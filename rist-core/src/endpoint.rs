@@ -386,7 +386,9 @@ impl PeerConfig {
         let mut srp_compat_legacy = false;
         let mut specified_options = Vec::new();
 
-        for (key, value) in parse_query(parsed.query) {
+        for (key, raw_value) in parse_query(parsed.query) {
+            let decoded = percent_decode(key, raw_value)?;
+            let value = decoded.as_ref();
             match key {
                 "buffer" => {
                     let duration = parse_millis(key, value)?;
@@ -452,18 +454,29 @@ impl PeerConfig {
                 "stream-id" => advanced.stream_id = Some(parse_u16(key, value)?),
                 "rtp-timestamp" => advanced.rtp_timestamp = Some(parse_i32(key, value)?),
                 "rtp-sequence" => advanced.rtp_sequence = Some(parse_i32(key, value)?),
-                "rtp-ptype" => advanced.rtp_output_payload_type = Some(parse_u8(key, value)?),
+                "rtp-ptype" => {
+                    let ptype = parse_u8(key, value)?;
+                    if ptype > 127 {
+                        return Err(Error::InvalidQueryValue {
+                            key: key.to_string(),
+                            value: value.to_string(),
+                        });
+                    }
+                    advanced.rtp_output_payload_type = Some(ptype);
+                }
                 "multiplex-mode" => advanced.multiplex_mode = Some(parse_multiplex_mode(value)?),
                 "multiplex-filter" => advanced.multiplex_filter = non_empty_string(value),
                 "profile" => advanced.profile = Some(parse_profile(value)?),
                 "verbose-level" => advanced.verbose_level = Some(parse_i32(key, value)?),
                 _ => return Err(Error::UnsupportedQueryOption(key.to_string())),
             }
-            specified_options.push(key.to_string());
+            if !specified_options.iter().any(|existing| existing == key) {
+                specified_options.push(key.to_string());
+            }
         }
 
         if secret.is_none() {
-            if key_size_bits.is_some() {
+            if key_size_bits.is_some_and(|bits| bits != 0) {
                 return Err(Error::MissingQueryOption {
                     option: "aes-type".to_string(),
                     required: "secret".to_string(),
@@ -508,6 +521,7 @@ impl PeerConfig {
         }
 
         let encryption = match (secret, key_size_bits) {
+            (_, Some(0)) => None,
             (Some(secret), Some(key_size_bits)) => Some(EncryptionConfig {
                 secret,
                 key_size_bits,
@@ -518,7 +532,7 @@ impl PeerConfig {
                 key_size_bits: 128,
                 key_rotation,
             }),
-            (None, Some(_)) => unreachable!("aes-type without secret was rejected"),
+            (None, Some(_)) => unreachable!("nonzero aes-type without secret was rejected"),
             (None, None) => None,
         };
 
@@ -556,11 +570,15 @@ struct RistUrlParts<'a> {
 }
 
 fn parse_rist_url(input: &str) -> Result<RistUrlParts<'_>> {
-    let Some(rest) = input.strip_prefix("rist://") else {
+    let Some((scheme, rest)) = input.split_once("://") else {
         return Err(Error::InvalidUrl("scheme must be rist".to_string()));
     };
+    if !scheme.eq_ignore_ascii_case("rist") {
+        return Err(Error::InvalidUrl("scheme must be rist".to_string()));
+    }
 
     let (authority, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
     let listen = authority.starts_with('@');
     let authority = if listen { &authority[1..] } else { authority };
     let (host, port) = parse_authority(authority, listen)?;
@@ -613,6 +631,53 @@ fn parse_query(query: &str) -> impl Iterator<Item = (&str, &str)> {
         .split('&')
         .filter(|part| !part.is_empty())
         .map(|part| part.split_once('=').unwrap_or((part, "")))
+}
+
+fn percent_decode<'a>(key: &str, value: &'a str) -> Result<std::borrow::Cow<'a, str>> {
+    if !value.as_bytes().contains(&b'%') {
+        return Ok(std::borrow::Cow::Borrowed(value));
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(Error::InvalidQueryValue {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            }
+            let hi = hex_nibble(bytes[i + 1]);
+            let lo = hex_nibble(bytes[i + 2]);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err(Error::InvalidQueryValue {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| Error::InvalidQueryValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        })
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn parse_millis(key: &str, value: &str) -> Result<Duration> {
@@ -917,5 +982,36 @@ mod tests {
         .unwrap();
         assert_eq!(config.encryption.unwrap().key_size_bits, 192);
         assert!(config.srp_compat_legacy);
+    }
+
+    #[test]
+    fn percent_decodes_url_options_handles_aes_type_zero_and_case_insensitive_scheme() {
+        let config = PeerConfig::parse(
+            "RIST://127.0.0.1:8000/?secret=my%20sec%26ret%3D1&cname=node%20a&username=u%2F1&password=p%252&buffer=100&buffer=150",
+        )
+        .unwrap();
+        assert_eq!(config.encryption.as_ref().unwrap().secret, "my sec&ret=1");
+        assert_eq!(config.cname.as_deref(), Some("node a"));
+        assert_eq!(config.srp_username.as_deref(), Some("u/1"));
+        assert_eq!(config.srp_password.as_deref(), Some("p%2"));
+        assert_eq!(config.recovery.length_max, Duration::from_millis(150));
+        assert_eq!(
+            config
+                .specified_options
+                .iter()
+                .filter(|opt| opt.as_str() == "buffer")
+                .count(),
+            1
+        );
+
+        let clear = PeerConfig::parse("rist://127.0.0.1:8000?aes-type=0").unwrap();
+        assert!(clear.encryption.is_none());
+        let disabled = PeerConfig::parse("rist://127.0.0.1:8000?secret=abc&aes-type=0").unwrap();
+        assert!(disabled.encryption.is_none());
+
+        assert!(matches!(
+            PeerConfig::parse("rist://127.0.0.1:8000?rtp-ptype=128"),
+            Err(Error::InvalidQueryValue { .. })
+        ));
     }
 }

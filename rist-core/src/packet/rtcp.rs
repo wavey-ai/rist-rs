@@ -42,6 +42,10 @@ impl RtcpHeader {
                 actual: input.len(),
             });
         }
+        let version = input[0] >> 6;
+        if version != RTCP_VERSION {
+            return Err(Error::UnsupportedRtpVersion(version));
+        }
         let length_words_minus_one = u16::from_be_bytes([input[2], input[3]]);
         let advertised = (usize::from(length_words_minus_one) + 1) * 4;
         if input.len() < advertised {
@@ -172,7 +176,8 @@ pub fn encode_empty_receiver_report(ssrc: u32, out: &mut Vec<u8>) {
 }
 
 pub fn encode_sdes_cname(ssrc: u32, cname: &str, out: &mut Vec<u8>) {
-    let name = cname.as_bytes();
+    let raw = cname.as_bytes();
+    let name = &raw[..raw.len().min(u8::MAX as usize)];
     let sdes_size = ((10 + name.len() + 1) + 3) & !3;
     RtcpHeader {
         flags: RTCP_SDES_FLAGS,
@@ -313,8 +318,40 @@ pub fn encode_nack_chunk(
 /// The number of leading sequences of `missing` that one NACK packet of at
 /// most `max_records` records can carry (see [`encode_nack_chunk`]).
 pub fn nack_chunk_len(mode: NackMode, missing: &[u32], max_records: usize) -> usize {
-    let mut scratch = Vec::new();
-    encode_nack_chunk(mode, 0, missing, max_records, &mut scratch)
+    if missing.is_empty() || max_records == 0 {
+        return 0;
+    }
+    let mut records = 1_usize;
+    let mut start = missing[0];
+    let mut extra = 0_u16;
+    let mut consumed = 1_usize;
+    for &sequence in &missing[1..] {
+        if consumed >= MAX_NACK_PACKET_REQUESTS {
+            break;
+        }
+        let offset = sequence.wrapping_sub(start);
+        match mode {
+            NackMode::Range
+                if offset == u32::from(extra) + 1
+                    && usize::from(extra) + 1 < MAX_NACK_RANGE_PACKETS =>
+            {
+                extra += 1;
+            }
+            NackMode::Bitmask if (1..=16).contains(&offset) => {
+                extra |= 1 << (offset - 1);
+            }
+            _ => {
+                if records == max_records {
+                    break;
+                }
+                records += 1;
+                start = sequence;
+                extra = 0;
+            }
+        }
+        consumed += 1;
+    }
+    consumed
 }
 
 fn push_nack_record(out: &mut Vec<u8>, start: u32, extra: u16) {
@@ -411,7 +448,7 @@ pub fn decode_compound(input: &[u8]) -> Result<Vec<RtcpPacket>> {
         let subtype = header.flags & 0x1f;
         let decoded = match header.packet_type {
             PTYPE_SR => decode_sender_report(packet)?.map(RtcpPacket::SenderReport),
-            PTYPE_RR if header.length_words_minus_one == 1 => {
+            PTYPE_RR if (header.flags & 0x1f) == 0 || header.length_words_minus_one == 1 => {
                 Some(RtcpPacket::EmptyReceiverReport { ssrc: header.ssrc })
             }
             PTYPE_RR => decode_receiver_report(packet)?.map(RtcpPacket::ReceiverReport),
@@ -422,7 +459,10 @@ pub fn decode_compound(input: &[u8]) -> Result<Vec<RtcpPacket>> {
             PTYPE_NACK_CUSTOM if subtype == ECHO_REQUEST || subtype == ECHO_RESPONSE => {
                 decode_echo(packet)?.map(RtcpPacket::Echo)
             }
-            PTYPE_NACK_CUSTOM | PTYPE_NACK_BITMASK => {
+            PTYPE_NACK_CUSTOM if subtype == NACK_FMT_RANGE => {
+                Some(RtcpPacket::Nack(decode_nack(packet, 0)?))
+            }
+            PTYPE_NACK_BITMASK if subtype == NACK_FMT_BITMASK => {
                 Some(RtcpPacket::Nack(decode_nack(packet, 0)?))
             }
             _ => Some(RtcpPacket::Unknown {
@@ -474,19 +514,38 @@ fn decode_receiver_report(input: &[u8]) -> Result<Option<ReceiverReport>> {
 
 fn decode_sdes(input: &[u8]) -> Result<Option<String>> {
     let header = RtcpHeader::decode(input)?;
-    if header.packet_len() < 10 || input[8] != 1 {
+    let packet_len = header.packet_len();
+    if packet_len < 10 {
         return Ok(None);
     }
-    let name_len = usize::from(input[9]);
-    if input.len() < 10 + name_len {
-        return Err(Error::PacketTooShort {
-            needed: 10 + name_len,
-            actual: input.len(),
-        });
+    let mut offset = 8;
+    while offset < packet_len {
+        let item_type = input[offset];
+        if item_type == 0 {
+            break;
+        }
+        if offset + 2 > packet_len {
+            return Err(Error::PacketTooShort {
+                needed: offset + 2,
+                actual: packet_len,
+            });
+        }
+        let item_len = usize::from(input[offset + 1]);
+        let item_end = offset + 2 + item_len;
+        if item_end > packet_len {
+            return Err(Error::PacketTooShort {
+                needed: item_end,
+                actual: packet_len,
+            });
+        }
+        if item_type == 1 {
+            return Ok(Some(
+                String::from_utf8_lossy(&input[offset + 2..item_end]).to_string(),
+            ));
+        }
+        offset = item_end;
     }
-    Ok(Some(
-        String::from_utf8_lossy(&input[10..10 + name_len]).to_string(),
-    ))
+    Ok(None)
 }
 
 fn decode_echo(input: &[u8]) -> Result<Option<Echo>> {
@@ -518,13 +577,41 @@ fn read_u32(input: &[u8], offset: usize) -> u32 {
     ])
 }
 
+fn rtcp_unpadded_end(header: RtcpHeader, input: &[u8]) -> Result<usize> {
+    let packet_len = header.packet_len();
+    if header.flags & 0x20 == 0 {
+        return Ok(packet_len);
+    }
+    if packet_len <= RtcpHeader::LEN {
+        return Err(Error::InvalidRtcpLength {
+            advertised: packet_len,
+            actual: input.len(),
+        });
+    }
+    let padding = usize::from(input[packet_len - 1]);
+    if padding == 0 || padding > packet_len - RtcpHeader::LEN {
+        return Err(Error::InvalidRtcpLength {
+            advertised: packet_len,
+            actual: input.len(),
+        });
+    }
+    Ok(packet_len - padding)
+}
+
 fn decode_range_nack(input: &[u8], seq_msb: u32) -> Result<Vec<u32>> {
     if input.len() < 12 || &input[8..12] != b"RIST" {
         return Ok(Vec::new());
     }
     let header = RtcpHeader::decode(input)?;
-    let record_count = header.length_words_minus_one.saturating_sub(2) as usize;
-    decode_records(&input[12..], record_count, seq_msb, NackMode::Range)
+    if header.flags & 0x1f != NACK_FMT_RANGE {
+        return Ok(Vec::new());
+    }
+    let end = rtcp_unpadded_end(header, input)?;
+    if end < 12 {
+        return Ok(Vec::new());
+    }
+    let record_count = (end - 12) / 4;
+    decode_records(&input[12..end], record_count, seq_msb, NackMode::Range)
 }
 
 fn decode_bitmask_nack(input: &[u8], seq_msb: u32) -> Result<Vec<u32>> {
@@ -532,8 +619,15 @@ fn decode_bitmask_nack(input: &[u8], seq_msb: u32) -> Result<Vec<u32>> {
         return Ok(Vec::new());
     }
     let header = RtcpHeader::decode(input)?;
-    let record_count = header.length_words_minus_one.saturating_sub(2) as usize;
-    decode_records(&input[12..], record_count, seq_msb, NackMode::Bitmask)
+    if header.flags & 0x1f != NACK_FMT_BITMASK {
+        return Ok(Vec::new());
+    }
+    let end = rtcp_unpadded_end(header, input)?;
+    if end < 12 {
+        return Ok(Vec::new());
+    }
+    let record_count = (end - 12) / 4;
+    decode_records(&input[12..end], record_count, seq_msb, NackMode::Bitmask)
 }
 
 fn decode_records(
@@ -570,16 +664,23 @@ fn decode_records(
             });
         }
         out.push(base);
+        let offset_seq = |offset: u16| {
+            if seq_msb == 0 {
+                u32::from(start.wrapping_add(offset))
+            } else {
+                base.wrapping_add(u32::from(offset))
+            }
+        };
         match mode {
             NackMode::Range => {
-                for offset in 1..=u32::from(extra) {
-                    out.push(seq_msb | u32::from(start.wrapping_add(offset as u16)));
+                for offset in 1..=extra {
+                    out.push(offset_seq(offset));
                 }
             }
             NackMode::Bitmask => {
                 for bit in 0..16 {
                     if extra & (1 << bit) != 0 {
-                        out.push(seq_msb | u32::from(start.wrapping_add(bit + 1)));
+                        out.push(offset_seq(bit + 1));
                     }
                 }
             }
@@ -836,5 +937,76 @@ mod tests {
         assert_eq!(decoded.len(), MAX_NACK_PACKET_REQUESTS);
         assert_eq!(decoded[0], 0);
         assert_eq!(*decoded.last().unwrap(), 2 * 4095);
+    }
+
+    #[test]
+    fn rejects_wrong_rtcp_version_and_non_nack_subtypes_and_caps_sdes_cname() {
+        // Non-v2 RTCP rejected.
+        let bad_version = [0x00, PTYPE_RR, 0, 1, 0, 0, 0, 1];
+        assert_eq!(
+            RtcpHeader::decode(&bad_version),
+            Err(Error::UnsupportedRtpVersion(0))
+        );
+
+        // Echo packet passed directly to decode_nack must NOT parse as Range NACK.
+        let mut echo = Vec::new();
+        encode_echo(
+            Echo {
+                ssrc: 7,
+                ntp_timestamp: 0x0102_0304_0506_0708,
+                kind: EchoKind::Request,
+            },
+            &mut echo,
+        );
+        assert!(decode_nack(&echo, 0).unwrap().is_empty());
+
+        // Non-Generic-NACK RFC 4585 PT=205 (e.g. FMT=3 TMMBR) is ignored by decode_nack
+        // and returned as Unknown by decode_compound.
+        let mut tmmbr = Vec::new();
+        RtcpHeader {
+            flags: 0x83,
+            packet_type: PTYPE_NACK_BITMASK,
+            length_words_minus_one: 3,
+            ssrc: 1,
+        }
+        .encode(&mut tmmbr);
+        tmmbr.extend_from_slice(&[0, 0, 0, 2, 0, 10, 0, 5]);
+        assert!(decode_nack(&tmmbr, 0).unwrap().is_empty());
+        assert_eq!(
+            decode_compound(&tmmbr).unwrap(),
+            vec![RtcpPacket::Unknown {
+                packet_type: PTYPE_NACK_BITMASK,
+                flags: 0x83,
+            }]
+        );
+
+        // Padded Range NACK strips trailing padding word instead of treating it as a record.
+        let mut padded_nack = Vec::new();
+        encode_nack(NackMode::Range, 5, &[42], &mut padded_nack);
+        padded_nack[0] |= 0x20; // P bit
+        let words = u16::from_be_bytes([padded_nack[2], padded_nack[3]]) + 1;
+        padded_nack[2..4].copy_from_slice(&words.to_be_bytes());
+        padded_nack.extend_from_slice(&[0, 0, 0, 4]); // 4 bytes padding
+        assert_eq!(decode_nack(&padded_nack, 0).unwrap(), vec![42]);
+
+        // seq_msb != 0 rolls over cleanly into the next upper 16-bit epoch.
+        let mut wrap_nack = Vec::new();
+        encode_nack(NackMode::Range, 5, &[0xffff, 0x1_0000, 0x1_0001], &mut wrap_nack);
+        assert_eq!(
+            decode_nack(&wrap_nack, 0x0001_0000).unwrap(),
+            vec![0x0001_ffff, 0x0002_0000, 0x0002_0001]
+        );
+
+        // CNAME > 255 bytes is capped at 255 bytes instead of overflowing u8 length.
+        let long_cname = "a".repeat(300);
+        let mut sdes = Vec::new();
+        encode_sdes_cname(9, &long_cname, &mut sdes);
+        assert_eq!(
+            decode_compound(&sdes).unwrap(),
+            vec![RtcpPacket::SourceDescription {
+                ssrc: 9,
+                cname: "a".repeat(255),
+            }]
+        );
     }
 }

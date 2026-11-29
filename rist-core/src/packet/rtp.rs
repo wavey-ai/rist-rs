@@ -6,6 +6,7 @@ pub const RIST_RTP_EXTENSION_LEN: usize = 8;
 pub const RIST_RTP_EXTENSION_IDENTIFIER: [u8; 2] = *b"RI";
 pub const RIST_RTP_EXTENSION_WORDS: u16 = 1;
 pub const RIST_RTP_EXTENSION_NPD_FLAG: u8 = 1 << 7;
+pub const RIST_RTP_EXTENSION_EXT_SEQ_FLAG: u8 = 1 << 6;
 pub const RTP_VERSION: u8 = 2;
 pub const RTP_MPEGTS_FLAGS: u8 = 0x80;
 pub const RTP_PAYLOAD_TYPE_MPEGTS: u8 = 0x21;
@@ -108,6 +109,10 @@ impl RistRtpExtension {
         self.flags & RIST_RTP_EXTENSION_NPD_FLAG != 0
     }
 
+    pub fn has_extended_sequence(self) -> bool {
+        self.flags & RIST_RTP_EXTENSION_EXT_SEQ_FLAG != 0
+    }
+
     pub fn encode(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&RIST_RTP_EXTENSION_IDENTIFIER);
         out.extend_from_slice(&RIST_RTP_EXTENSION_WORDS.to_be_bytes());
@@ -148,7 +153,7 @@ impl<'a> RtpPacket<'a> {
             }
 
             let extension = if identifier == RIST_RTP_EXTENSION_IDENTIFIER
-                && length_words == RIST_RTP_EXTENSION_WORDS
+                && length_words >= RIST_RTP_EXTENSION_WORDS
                 && extension_payload_len >= 4
             {
                 let data_offset = payload_offset + RTP_EXTENSION_HEADER_LEN;
@@ -169,10 +174,29 @@ impl<'a> RtpPacket<'a> {
             None
         };
 
+        let payload_end = if header.padding {
+            if payload_offset >= input.len() {
+                return Err(Error::PacketTooShort {
+                    needed: payload_offset + 1,
+                    actual: input.len(),
+                });
+            }
+            let padding_len = usize::from(input[input.len() - 1]);
+            if padding_len == 0 || padding_len > input.len() - payload_offset {
+                return Err(Error::PacketTooShort {
+                    needed: payload_offset + padding_len.max(1),
+                    actual: input.len(),
+                });
+            }
+            input.len() - padding_len
+        } else {
+            input.len()
+        };
+
         Ok(Self {
             header,
             extension,
-            payload: &input[payload_offset..],
+            payload: &input[payload_offset..payload_end],
         })
     }
 }
@@ -284,5 +308,48 @@ mod tests {
         let decoded = RtpPacket::decode(&bytes).unwrap();
         assert_eq!(decoded.extension, None);
         assert_eq!(decoded.payload, b"payload");
+    }
+
+    #[test]
+    fn strips_rtp_padding_and_accepts_multi_word_rist_extension() {
+        let mut bytes = encode_packet(RtpHeader::new_mpegts(5, 9, 0x1234), b"ts");
+        bytes[0] |= 0x20; // P bit
+        bytes.extend_from_slice(&[0, 0, 3]); // 3 padding bytes
+        let decoded = RtpPacket::decode(&bytes).unwrap();
+        assert!(decoded.header.padding);
+        assert_eq!(decoded.payload, b"ts");
+
+        // Zero padding count is invalid per RFC 3550 §5.1.
+        let mut bad = encode_packet(RtpHeader::new_mpegts(5, 9, 0x1234), b"ts");
+        bad[0] |= 0x20;
+        bad.push(0);
+        assert!(RtpPacket::decode(&bad).is_err());
+
+        // Multi-word "RI" header extension still exposes the first RIST word.
+        let mut ext = encode_packet(RtpHeader::new_mpegts(6, 10, 0x1234), b"ok");
+        ext[0] |= 0x10;
+        ext.splice(
+            12..12,
+            [
+                b'R',
+                b'I',
+                0,
+                2,
+                RIST_RTP_EXTENSION_NPD_FLAG | RIST_RTP_EXTENSION_EXT_SEQ_FLAG,
+                0x40,
+                0x12,
+                0x34,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        let decoded = RtpPacket::decode(&ext).unwrap();
+        let rist = decoded.extension.unwrap();
+        assert!(rist.has_null_packet_deletion());
+        assert!(rist.has_extended_sequence());
+        assert_eq!(rist.sequence_extension, 0x1234);
+        assert_eq!(decoded.payload, b"ok");
     }
 }

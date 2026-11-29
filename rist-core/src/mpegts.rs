@@ -48,11 +48,6 @@ pub fn suppress_null_packets(payload: &[u8]) -> Result<NullPacketSuppression> {
         }
     }
 
-    if suppressed == 0 {
-        out.clear();
-        out.extend_from_slice(payload);
-    }
-
     Ok(NullPacketSuppression {
         payload: out,
         npd_bits,

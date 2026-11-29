@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::mpegts::{TS_PACKET_SIZE, TS_SYNC_BYTE};
+use crate::mpegts::{TS_PACKET_SIZE, TS_PACKET_SIZE_WITH_RS, TS_SYNC_BYTE};
 use crate::ReceivedPayload;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,13 @@ impl SplitMode {
                     && payload[0] == TS_SYNC_BYTE =>
             {
                 (payload.len() / TS_PACKET_SIZE / 2) * TS_PACKET_SIZE
+            }
+            Self::Auto
+                if payload.len() >= 2 * TS_PACKET_SIZE_WITH_RS
+                    && payload.len() % TS_PACKET_SIZE_WITH_RS == 0
+                    && payload[0] == TS_SYNC_BYTE =>
+            {
+                (payload.len() / TS_PACKET_SIZE_WITH_RS / 2) * TS_PACKET_SIZE_WITH_RS
             }
             Self::Auto | Self::Half => payload.len() / 2,
         };
