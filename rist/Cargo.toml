@@ -5,28 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure Rust RIST protocol implementation and safe librist bindings"
+description = "Pure Rust RIST (Simple, Main, Advanced) protocol implementation"
 
 [lib]
 name = "rist"
 
 [features]
-default = []
-pure-rust = ["dep:mio", "dep:rist-core", "dep:rist-mio"]
+default = ["pure-rust"]
+pure-rust = []
 tokio = ["dep:tokio"]
 
 [dependencies]
-mio = { version = "1", features = ["os-poll"], optional = true }
-rist-core = { version = "0.2.0", path = "../rist-core", optional = true }
-rist-mio = { version = "0.2.0", path = "../rist-mio", optional = true }
-rist-sys = { version = "0.2.0", path = "../rist-sys" }
+mio = { version = "1", features = ["os-poll"] }
+rist-core = { version = "0.2.0", path = "../rist-core" }
+rist-mio = { version = "0.2.0", path = "../rist-mio" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "macros", "net"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.29", features = ["net", "socket", "uio"] }
-zeroize = "1"
 
 [[example]]
 name = "sender"

@@ -25,8 +25,8 @@ pub mod mio {
         MainMediaFlowTimedOut, MainMioMultiSend, MainMioMultiSender, MainMioPeer,
         MainMioPeerControlPacket, MainMioPeerPacket, MainMioReceiver, MainMioSender,
         MainMioSessionPoll, MainReceiverEvent, MainReceiverEventQueues, MainSenderEvent,
-        MainSenderEventQueues, NetworkInterface, ReceivePeerId, RtpUdpSocket, SimpleMioReceiver,
-        SimpleMioSender,
+        MainSenderEventQueues, NetworkInterface, ReceivePeerId, RtpUdpSocket,
+        ShardedMainMultiSender, SimpleMioReceiver, SimpleMioSender,
     };
 }
 

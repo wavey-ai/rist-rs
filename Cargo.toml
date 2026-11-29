@@ -3,9 +3,7 @@ resolver = "2"
 members = [
     "rist",
     "rist-core",
-    "rist-interop-tests",
     "rist-mio",
-    "rist-sys",
     "rist-tools",
 ]
 

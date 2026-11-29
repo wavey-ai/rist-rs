@@ -82,8 +82,18 @@ impl BackgroundReceiverBuilder {
     /// bytes as hints to drain the FIFO.
     #[cfg(unix)]
     pub fn notify_fd(mut self, fd: std::os::fd::OwnedFd) -> Result<Self> {
-        crate::data_fd::nonblocking(&fd)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        use std::os::fd::AsRawFd;
+        let status = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if status < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if status & libc::O_NONBLOCK == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "notification descriptor must operate in nonblocking mode",
+            )
+            .into());
+        }
         self.notification = Notification(Some(fd.into()));
         Ok(self)
     }

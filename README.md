@@ -1,8 +1,8 @@
 # rist-rs
 
-A high-performance, pure Rust implementation of **RIST (Reliable Internet Stream Transport)** covering **Simple (TR-06-1)**, **Main (TR-06-2)**, and **Advanced (TR-06-4)** profiles, alongside safe synchronous and Tokio wrappers for the C reference library [`librist`](https://code.videolan.org/rist/librist).
+A high-performance, 100% pure Rust implementation of **RIST (Reliable Internet Stream Transport)** covering **Simple (TR-06-1)**, **Main (TR-06-2)**, and **Advanced (TR-06-4)** profiles.
 
-The protocol core (`rist-core`) and nonblocking UDP transport (`rist-mio`) are `#![forbid(unsafe_code)]`, require **no C dependencies**, target **Rust 1.74+**, and are engineered for ultra-low-latency broadcast delivery and high-scale multi-core fan-out.
+All published library crates (`rist-core`, `rist-mio`, and `wavey-rist`) and CLI tools (`rist-tools`) require **zero C dependencies** (no `librist`, no `pkg-config`, no `bindgen`), target **Rust 1.74+**, and enforce `#![forbid(unsafe_code)]` across the protocol core and UDP transport.
 
 ---
 
@@ -60,14 +60,12 @@ Hot-path heap allocations once warm: **0 allocs/packet** on single-peer and mult
 
 ## Workspace Crates
 
-| Crate | Purpose | `unsafe` | C `librist` Required? |
-| --- | --- | --- | --- |
-| `rist-core` | Sans-I/O protocol engine: RTP/RTCP/GRE/VSF/Advanced framing, NACK recovery, RTT/congestion control, AES-CTR PSK, EAP-SRP v3/v4, LZ4, MPEG-TS NPD & split/merge, URL parser | `#![forbid(unsafe_code)]` | No |
-| `rist-mio` | Nonblocking Mio UDP transport: Simple/Main/Advanced senders & receivers, multipath bonding, listeners, reflector, `sendmmsg`/`recvmmsg` batching, `ShardedMainMultiSender` | `#![forbid(unsafe_code)]` | No |
-| `wavey-rist` (`rist`) | High-level API: `pure` module (ordered playout, background I/O, FIFO, callbacks, crystal drift tracking) + safe sync/Tokio `librist` FFI wrappers | FFI / OS clock only | Yes (`librist >= 0.2.20`) |
-| `rist-tools` | `rist-udp` (native UDP/RTP ↔ RIST bridge) and `rist-loss-proxy` (deterministic loss injector & NDJSON verifier) | None | Only for `native-bridge` |
-| `rist-sys` | Raw `bindgen` FFI bindings to `librist` | FFI | Yes (`librist >= 0.2.20`) |
-| `rist-interop-tests` | 48-test black-box bidirectional interoperability suite against pinned `librist 0.2.20` | None | Yes (`librist >= 0.2.20`) |
+| Crate | Purpose | `unsafe` |
+| --- | --- | --- |
+| `rist-core` | Sans-I/O protocol engine: RTP/RTCP/GRE/VSF/Advanced framing, NACK recovery, RTT/congestion control, AES-CTR PSK, EAP-SRP v3/v4, LZ4, MPEG-TS NPD & split/merge, URL parser | `#![forbid(unsafe_code)]` |
+| `rist-mio` | Nonblocking Mio UDP transport: Simple/Main/Advanced senders & receivers, multipath bonding, listeners, reflector, `sendmmsg`/`recvmmsg` batching, `ShardedMainMultiSender` | `#![forbid(unsafe_code)]` |
+| `wavey-rist` (`rist`) | High-level pure Rust API: synchronous/ordered playout, background I/O, FIFO, callbacks, crystal drift tracking, and native `tokio` async `AsyncSender` / `AsyncReceiver` | OS monotonic clock / pipe only |
+| `rist-tools` | `rist-udp` (native UDP/RTP ↔ RIST bridge) and `rist-loss-proxy` (deterministic loss injector & NDJSON verifier) | None |
 
 ---
 
@@ -158,29 +156,29 @@ let _next_deadline = sender.service_all(Instant::now(), 0)?;
 let stats = sender.stats();
 ```
 
-### Async Tokio API (`wavey-rist`)
+### Pure Rust Async Tokio API (`wavey-rist` — Zero C Dependencies)
 
 ```toml
 [dependencies]
-wavey-rist = { version = "0.2", features = ["tokio", "pure-rust"] }
+wavey-rist = { version = "0.2", features = ["tokio"] }
 ```
 
 ```rust
 use rist::tokio::{AsyncReceiver, AsyncSender};
 use rist::Profile;
 
-// Receiver
-let mut receiver = AsyncReceiver::bind(Profile::Main, "rist://@:5000")?;
-while let Some(data) = receiver.recv().await? {
-    println!("received {} bytes", data.payload().len());
+// Receiver (recvmmsg + zero-alloc in-place decryption + ordered playout)
+let receiver = AsyncReceiver::bind(Profile::Main, "rist://@127.0.0.1:5000")?;
+while let Some(block) = receiver.recv().await? {
+    println!("received {} bytes", block.payload.payload.len());
 }
 
-// Sender
-let sender = AsyncSender::connect(Profile::Main, "rist://192.168.1.1:5000").await?;
+// Sender (nonblocking mio worker driving sends, NACKs, and timers)
+let mut sender = AsyncSender::connect(Profile::Main, "rist://127.0.0.1:5000").await?;
 sender.send(b"hello").await?;
 ```
 
-Optional byte-stream adapters (`into_byte_stream()` implementing `AsyncRead`/`AsyncWrite`) and structured v3 stats (`raw_stats()` / `subscribe_stats()`) are also available. See [`rist/examples/`](rist/examples/) for runnable examples.
+Optional byte-stream adapters (`into_byte_stream()` implementing `AsyncRead`/`AsyncWrite`) and `sender.stats()` are built in. See [`rist/examples/`](rist/examples/) for runnable sync and async examples.
 
 ---
 
@@ -229,19 +227,8 @@ RIST Main and Advanced PSK encryption uses AES-CTR with PBKDF2-HMAC-SHA256 deriv
 
 ## Building, Testing & Benchmarking
 
-### Pure Rust Only (No `librist` Installed)
-
 ```sh
-cargo test -p rist-core -p rist-mio --locked
-cargo clippy -p rist-core -p rist-mio -p rist-tools --all-targets --locked -- -D warnings
-```
-
-### Full Workspace + `librist 0.2.20` C Interop Gate
-
-Requires `librist >= 0.2.20` discoverable via `pkg-config`:
-
-```sh
-RIST_INTEROP=1 cargo test --workspace --all-features --locked -- --test-threads=1
+cargo test --workspace --all-features --locked -- --test-threads=1
 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 cargo fmt --all --check
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --no-deps
@@ -264,6 +251,5 @@ cargo test -p rist-core --release --test recovery_sim --locked -- --ignored --no
 
 ## Requirements & License
 
-- **Rust:** 1.74 or newer (pure Rust crates `rist-core` and `rist-mio` have zero system library requirements)
-- **Optional C library:** `librist >= 0.2.20` via `pkg-config` (only required for `rist-sys`, the `wavey-rist` C bindings, `rist-tools --features native-bridge`, and `rist-interop-tests`)
+- **Rust:** 1.74 or newer (zero C or system library dependencies)
 - **License:** MIT
