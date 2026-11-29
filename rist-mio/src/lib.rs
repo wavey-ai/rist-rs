@@ -5187,11 +5187,21 @@ impl MainMioSender {
         if self.next_timer_at.is_some_and(|at| now < at) {
             return;
         }
-        if let Some(packet) = self.core.poll_rtcp(now, ntp_timestamp) {
+        if let Some((mut packet, media_ntp)) =
+            self.core.poll_rtcp_with_media_time(now, ntp_timestamp)
+        {
+            if let Some(advanced) = &mut self.advanced {
+                if let Ok(wrapped) = advanced.wrap_control(packet, media_ntp) {
+                    packet = wrapped;
+                } else {
+                    return;
+                }
+            }
             if let Ok(write) = self.send_control(&packet.bytes) {
                 if write == DatagramWrite::Sent {
                     self.core.record_primary_bandwidth(now, packet.bytes.len());
                 }
+                let _ = self.send_advanced_echo(ntp_timestamp);
                 self.send_initial_buffer_offers();
             }
         }

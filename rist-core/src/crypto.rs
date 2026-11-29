@@ -259,6 +259,8 @@ pub struct PskKey {
     aes_key: AesKeySlot,
     previous_nonce: Option<[u8; 4]>,
     previous_aes_key: AesKeySlot,
+    future_nonce: Option<[u8; 4]>,
+    future_aes_key: AesKeySlot,
     rekey_window_start: Instant,
     rekeys_in_window: u8,
     nonce_health: [Option<NonceHealth>; TRACKED_NONCES],
@@ -331,6 +333,8 @@ impl PskKey {
             aes_key: AesKeySlot::default(),
             previous_nonce: None,
             previous_aes_key: AesKeySlot::default(),
+            future_nonce: None,
+            future_aes_key: AesKeySlot::default(),
             rekey_window_start: Instant::now(),
             rekeys_in_window: 0,
             nonce_health: [None; TRACKED_NONCES],
@@ -394,6 +398,8 @@ impl PskKey {
             aes_key: AesKeySlot::default(),
             previous_nonce: None,
             previous_aes_key: AesKeySlot::default(),
+            future_nonce: None,
+            future_aes_key: AesKeySlot::default(),
             rekey_window_start: Instant::now(),
             rekeys_in_window: 0,
             nonce_health: [None; TRACKED_NONCES],
@@ -616,9 +622,33 @@ impl PskKey {
                 AesKeySlot::default()
             };
         }
+        if self.future_nonce == Some(nonce) {
+            self.future_nonce = None;
+            self.future_aes_key = AesKeySlot::default();
+        }
         self.nonce = nonce;
         self.aes_key = AesKeySlot(Some(key));
         self.used_times = 0;
+    }
+
+    /// Pre-derives an announced upcoming nonce into a staging slot without
+    /// evicting the active or previous receive nonce.
+    pub fn prepare_future_nonce(&mut self, nonce: [u8; 4]) -> Result<()> {
+        if nonce == [0; 4] {
+            return Err(Error::InvalidPskNonce);
+        }
+        if (self.nonce == nonce && self.aes_key.is_derived())
+            || self.previous_nonce == Some(nonce)
+            || (self.future_nonce == Some(nonce) && self.future_aes_key.is_derived())
+        {
+            return Ok(());
+        }
+        self.refuse_latched(nonce)?;
+        self.charge_receive_rekey()?;
+        let key = ExpandedAesKey::derive(self.key_size, &self.password, &nonce);
+        self.future_nonce = Some(nonce);
+        self.future_aes_key = AesKeySlot(Some(key));
+        Ok(())
     }
 
     /// Makes `nonce` the receive nonce, deriving its AES key. Every change
@@ -710,6 +740,15 @@ impl PskKey {
         } else if self.nonce == nonce && self.aes_key.is_derived() {
             let key = self.aes_key.0.as_ref().ok_or(Error::InvalidPskNonce)?;
             (key.apply_copy(gre_version, sequence, input), None)
+        } else if self.future_nonce == Some(nonce) && self.future_aes_key.is_derived() {
+            let key = self
+                .future_aes_key
+                .0
+                .as_ref()
+                .ok_or(Error::InvalidPskNonce)?
+                .clone();
+            let out = key.apply_copy(gre_version, sequence, input);
+            (out, Some(key))
         } else {
             if let Err(error) = self.charge_receive_rekey() {
                 self.note_rejected();
@@ -1300,5 +1339,39 @@ mod tests {
             .decrypt_checked_with(active_nonce, 2, 2, &valid_ct2, |_| DecryptVerdict::Strong)
             .unwrap();
         assert_eq!(plain2, b"still-alive");
+    }
+
+    #[test]
+    fn prepare_future_nonce_stages_key_without_evicting_active_nonce() {
+        let active_nonce = [0x01, 0x02, 0x03, 0x04];
+        let next_nonce = [0x05, 0x06, 0x07, 0x08];
+        let mut tx1 = PskKey::from_nonce(128, 0, b"secret", active_nonce).unwrap();
+        let mut tx2 = PskKey::from_nonce(128, 0, b"secret", next_nonce).unwrap();
+        let mut rx = PskKey::receiver(128, b"secret").unwrap();
+
+        let ct1 = tx1.encrypt(1, 1, b"active-1");
+        assert_eq!(
+            rx.decrypt_checked_with(active_nonce, 1, 1, &ct1, |_| DecryptVerdict::Strong)
+                .unwrap(),
+            b"active-1"
+        );
+        // Announcing an upcoming nonce keeps active_nonce intact.
+        rx.prepare_future_nonce(next_nonce).unwrap();
+        assert_eq!(rx.nonce(), active_nonce);
+        let ct1b = tx1.encrypt(1, 2, b"active-2");
+        assert_eq!(
+            rx.decrypt_checked_with(active_nonce, 1, 2, &ct1b, |_| DecryptVerdict::Strong)
+                .unwrap(),
+            b"active-2"
+        );
+        // Rotating to next_nonce reuses the staged key and keeps active_nonce as previous.
+        let ct2 = tx2.encrypt(1, 3, b"rotated");
+        assert_eq!(
+            rx.decrypt_checked_with(next_nonce, 1, 3, &ct2, |_| DecryptVerdict::Strong)
+                .unwrap(),
+            b"rotated"
+        );
+        assert_eq!(rx.nonce(), next_nonce);
+        assert_eq!(rx.previous_nonce, Some(active_nonce));
     }
 }

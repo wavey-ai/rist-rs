@@ -630,7 +630,7 @@ impl<'a> AdvancedControl<'a> {
                 out.extend_from_slice(&responder_ssrc.to_be_bytes());
                 out.extend_from_slice(&control_index.to_be_bytes());
                 out.extend_from_slice(&[0; 2]);
-                let len = excerpt.len().min(6);
+                let len = excerpt.len().min(8);
                 out.extend_from_slice(&excerpt[..len]);
                 out.extend_from_slice(&[0; 8][len..]);
             }
@@ -749,6 +749,53 @@ impl AdvancedTimestamp {
         } else {
             source
         }
+    }
+}
+
+/// Reusable LZ4 block compressor that amortizes clearing its 16 KiB hash
+/// table across multiple datagrams by advancing the table offset.
+pub struct Lz4Compressor {
+    table: Box<lz_fear::raw::U16Table>,
+    offset: usize,
+}
+
+impl Default for Lz4Compressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Lz4Compressor {
+    pub fn new() -> Self {
+        Self {
+            table: Box::default(),
+            offset: 0,
+        }
+    }
+
+    /// Compress a datagram into an LZ4 block when it is smaller than the input.
+    /// The block has neither framing nor a size prefix.
+    pub fn compress(&mut self, payload: &[u8], scratch: &mut Vec<u8>) -> bool {
+        use lz_fear::raw::EncoderTable;
+
+        scratch.clear();
+        if payload.is_empty() || payload.len() > ADVANCED_MAX_DATAGRAM_LEN {
+            return false;
+        }
+        if self.offset.saturating_add(payload.len()) > usize::from(u16::MAX) {
+            *self.table = lz_fear::raw::U16Table::default();
+            self.offset = 0;
+        }
+        let ok = lz_fear::raw::compress2(payload, 0, &mut *self.table, &mut *scratch).is_ok();
+        let next_offset = self.offset.saturating_add(payload.len());
+        if next_offset <= usize::from(u16::MAX) {
+            self.table.offset(payload.len());
+            self.offset = next_offset;
+        } else {
+            *self.table = lz_fear::raw::U16Table::default();
+            self.offset = 0;
+        }
+        ok && scratch.len() < payload.len()
     }
 }
 
@@ -972,6 +1019,31 @@ mod tests {
             decompress_lz4(&oversized),
             Err(Error::InvalidAdvancedLz4Block)
         );
+
+        // Reusable Lz4Compressor must round-trip cleanly across u16::MAX offset resets.
+        let mut compressor = Lz4Compressor::new();
+        let mut scratch = Vec::new();
+        for index in 0u8..80 {
+            let mut input = vec![b'A'.wrapping_add(index % 26); 1_316];
+            input[0] = 0x47;
+            input[1] = index;
+            input[1_315] = index.wrapping_mul(3);
+            assert!(compressor.compress(&input, &mut scratch));
+            assert!(scratch.len() < input.len());
+            assert_eq!(decompress_lz4(&scratch).unwrap(), input);
+        }
+
+        // Unsupported control preserves all 8 excerpt bytes.
+        let excerpt = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut control = Vec::new();
+        AdvancedControl::Unsupported {
+            responder_ssrc: 0x1122_3344,
+            control_index: 0x8099,
+            excerpt: &excerpt,
+        }
+        .encode_packet(1, 0, 0x1122_3344, &mut control)
+        .unwrap();
+        assert_eq!(&control[control.len() - 8..], &excerpt);
     }
 
     #[test]
