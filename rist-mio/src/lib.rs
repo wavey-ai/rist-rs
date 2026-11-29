@@ -18,6 +18,13 @@ mod pairing;
 mod playout_reanchor;
 mod receive_peer;
 mod retry_cadence;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd"
+))]
+mod send_batch;
 mod simple_multi;
 mod simple_receive_bond;
 mod simple_receive_sessions;
@@ -395,16 +402,37 @@ impl RtpUdpSocket {
         use nix::sys::socket::{sendmsg, MsgFlags, SockaddrStorage};
         use std::io::IoSlice;
         use std::os::fd::AsRawFd;
-        let parts = [IoSlice::new(head), IoSlice::new(body)];
+        let parts_two = [IoSlice::new(head), IoSlice::new(body)];
+        let parts = if body.is_empty() {
+            &parts_two[..1]
+        } else if head.is_empty() {
+            &parts_two[1..]
+        } else {
+            &parts_two[..]
+        };
         let address = peer.map(SockaddrStorage::from);
         sendmsg(
             self.socket.as_raw_fd(),
-            &parts,
+            parts,
             &[],
             MsgFlags::empty(),
             address.as_ref(),
         )
         .map_err(nix_to_io)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    pub(crate) fn can_batch_send(&self) -> bool {
+        #[cfg(test)]
+        if !self.test_send_errors.is_empty() {
+            return false;
+        }
+        !self.librist_socket_retries && self.peer.is_none()
     }
 
     #[cfg(not(unix))]
@@ -6402,6 +6430,13 @@ pub struct MainMioMultiSender {
     selector: WeightedPeerSelector,
     pending: VecDeque<PendingMultiDatagram>,
     spare: Vec<Vec<u8>>,
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    send_batch: send_batch::SendMmsgBatch,
     selected: Vec<usize>,
     split_selected: Vec<usize>,
     split_mode: SplitMode,
@@ -6497,6 +6532,13 @@ struct MainMultiSenderPeerRuntime {
     buffer_offer_gre_v2_seen: bool,
     advanced: Option<AdvancedSender>,
     path: Option<usize>,
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    sockaddr: nix::sys::socket::SockaddrStorage,
     own_psk: bool,
     multicast_feedback_keys: VecDeque<(SocketAddr, PskKey)>,
     timers: MainSessionTimers,
@@ -6622,6 +6664,13 @@ impl MainMioMultiSender {
             selector: WeightedPeerSelector::new(),
             pending: VecDeque::with_capacity(PENDING_SEND_CAPACITY),
             spare: Vec::new(),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd"
+            ))]
+            send_batch: send_batch::SendMmsgBatch::default(),
             selected: Vec::new(),
             split_selected: Vec::new(),
             split_mode: SplitMode::Off,
@@ -6889,7 +6938,7 @@ impl MainMioMultiSender {
 
     fn push_peer(&mut self, peer: SocketAddr, weight: u32, path: Option<usize>) -> usize {
         let index = self.peers.len();
-        let runtime = self.new_peer_runtime(path);
+        let runtime = self.new_peer_runtime(peer, path);
         self.peers.push(MainMioPeer { addr: peer, weight });
         self.peer_index.insert((path, peer), index);
         self.peer_runtime.push(runtime);
@@ -6907,7 +6956,18 @@ impl MainMioMultiSender {
         index
     }
 
-    fn new_peer_runtime(&self, path: Option<usize>) -> MainMultiSenderPeerRuntime {
+    fn new_peer_runtime(
+        &self,
+        peer: SocketAddr,
+        path: Option<usize>,
+    ) -> MainMultiSenderPeerRuntime {
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )))]
+        let _ = peer;
         let sender = self.core.new_peer_state();
         MainMultiSenderPeerRuntime {
             buffer_offers_remaining: INITIAL_BUFFER_OFFER_COPIES,
@@ -6924,6 +6984,13 @@ impl MainMioMultiSender {
             sender,
             arrival_clock: None,
             path,
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd"
+            ))]
+            sockaddr: nix::sys::socket::SockaddrStorage::from(peer),
             own_psk: false,
             multicast_feedback_keys: VecDeque::new(),
             timers: MainSessionTimers::with_config(self.session_config),
@@ -7271,6 +7338,13 @@ impl MainMioMultiSender {
             paths,
             pending,
             spare,
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd"
+            ))]
+            send_batch,
             encrypted,
             shared_lz4,
             selected,
@@ -7302,16 +7376,162 @@ impl MainMioMultiSender {
             |mut packet| {
                 let mut accepted = 0;
                 let mut error = None;
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    target_os = "netbsd"
+                ))]
+                let batch_enabled = selected.len() >= 2;
                 for (position, &peer) in selected.iter().enumerate() {
                     let runtime = &mut peer_runtime[peer];
                     let destination = peers[peer].addr;
                     let path = runtime.path;
+                    let is_advanced = runtime.advanced_media(destination);
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "freebsd",
+                        target_os = "netbsd"
+                    ))]
+                    let mut use_batch = batch_enabled && {
+                        let target_socket = match path {
+                            Some(index) => &paths[index].1,
+                            None => &*socket,
+                        };
+                        target_socket.can_batch_send()
+                            && (pending.is_empty()
+                                || !pending.iter().any(|entry| entry.path == path))
+                    };
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "freebsd",
+                        target_os = "netbsd"
+                    ))]
+                    {
+                        let needed_slots = if is_advanced { 2 } else { 1 };
+                        if !send_batch.is_empty()
+                            && (!use_batch
+                                || send_batch.path() != path
+                                || send_batch.len() + needed_slots
+                                    > send_batch::SENDMMSG_BATCH_SIZE)
+                        {
+                            let batch_socket = match send_batch.path() {
+                                Some(index) => &paths[index].1,
+                                None => &*socket,
+                            };
+                            let (batch_accepted, batch_error) = send_batch.flush(
+                                batch_socket,
+                                packet.rtp_bytes(),
+                                pending,
+                                spare,
+                                pending_capacity,
+                            );
+                            accepted += batch_accepted;
+                            if let Some(err) = batch_error {
+                                error = Some(err);
+                            }
+                            if use_batch
+                                && !pending.is_empty()
+                                && pending.iter().any(|entry| entry.path == path)
+                            {
+                                use_batch = false;
+                            }
+                        }
+                    }
+                    let original_timestamp = runtime.arrival_clock.map(|clock| clock());
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "freebsd",
+                        target_os = "netbsd"
+                    ))]
+                    if use_batch {
+                        let sockaddr = runtime.sockaddr;
+                        let result = if is_advanced {
+                            let advanced = runtime.advanced.as_mut().expect("negotiated Advanced");
+                            packet.send_advanced_with_wire_len(&mut runtime.sender, |meta| {
+                                let (announcement, bytes, meta) = advanced
+                                    .encode_media_with_precompressed(
+                                        meta,
+                                        advanced_rtp_timestamp(
+                                            original_timestamp.unwrap_or(ntp_timestamp),
+                                        ),
+                                        payload,
+                                        packet.source_port_override(),
+                                        precompressed,
+                                    )?;
+                                if pending
+                                    .len()
+                                    .saturating_add(send_batch.len())
+                                    .saturating_add(selected.len() - position)
+                                    < pending_capacity
+                                {
+                                    if let Some(announcement) = announcement {
+                                        send_batch.push(
+                                            path,
+                                            destination,
+                                            sockaddr,
+                                            &announcement.bytes,
+                                            false,
+                                            false,
+                                        );
+                                    }
+                                }
+                                send_batch.push(path, destination, sockaddr, bytes, false, true);
+                                observe(peer, meta, bytes, &[]);
+                                Ok(((), meta.len))
+                            })
+                        } else {
+                            packet.try_transmit_original(
+                                &mut runtime.sender,
+                                encrypted,
+                                original_timestamp,
+                                |meta, head, body| {
+                                    if body.is_empty() {
+                                        send_batch.push(
+                                            path,
+                                            destination,
+                                            sockaddr,
+                                            head,
+                                            false,
+                                            true,
+                                        );
+                                    } else if original_timestamp.is_none() {
+                                        send_batch.push(
+                                            path,
+                                            destination,
+                                            sockaddr,
+                                            head,
+                                            true,
+                                            true,
+                                        );
+                                    } else {
+                                        send_batch.push_parts(
+                                            path,
+                                            destination,
+                                            sockaddr,
+                                            head,
+                                            body,
+                                            true,
+                                        );
+                                    }
+                                    observe(peer, meta, head, body);
+                                    Ok::<_, io::Error>(((), true))
+                                },
+                            )
+                        };
+                        if let Err(err) = result {
+                            error = Some(err);
+                        }
+                        continue;
+                    }
                     let socket = match path {
                         Some(index) => &mut paths[index].1,
                         None => &mut *socket,
                     };
-                    let original_timestamp = runtime.arrival_clock.map(|clock| clock());
-                    let result = if runtime.advanced_media(destination) {
+                    let result = if is_advanced {
                         let advanced = runtime.advanced.as_mut().expect("negotiated Advanced");
                         packet.send_advanced_with_wire_len(&mut runtime.sender, |meta| {
                             let (announcement, bytes, meta) = advanced
@@ -7373,6 +7593,29 @@ impl MainMioMultiSender {
                     match result {
                         Ok(()) => accepted += 1,
                         Err(err) => error = Some(err),
+                    }
+                }
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    target_os = "netbsd"
+                ))]
+                if !send_batch.is_empty() {
+                    let batch_socket = match send_batch.path() {
+                        Some(index) => &paths[index].1,
+                        None => &*socket,
+                    };
+                    let (batch_accepted, batch_error) = send_batch.flush(
+                        batch_socket,
+                        packet.rtp_bytes(),
+                        pending,
+                        spare,
+                        pending_capacity,
+                    );
+                    accepted += batch_accepted;
+                    if let Some(err) = batch_error {
+                        error = Some(err);
                     }
                 }
                 match error {
@@ -8747,11 +8990,33 @@ impl MainMioMultiSender {
 
     pub fn flush_pending(&mut self) -> io::Result<usize> {
         let mut sent = 0;
-        while let Some(pending) = self.pending.front() {
-            let socket = match pending.path {
+        let capacity = self.pending_capacity();
+        while let Some(front) = self.pending.front() {
+            let path = front.path;
+            let socket = match path {
                 Some(index) => &mut self.paths[index].1,
                 None => &mut self.socket,
             };
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd"
+            ))]
+            if let Some((batch_sent, would_block)) = self.send_batch.flush_pending(
+                socket,
+                path,
+                &mut self.pending,
+                &mut self.spare,
+                capacity,
+            ) {
+                sent += batch_sent;
+                if would_block {
+                    break;
+                }
+                continue;
+            }
+            let pending = self.pending.front().expect("front was checked");
             match send_parts(socket, pending.datagram.peer, &pending.datagram.bytes, &[]) {
                 Ok(write) => sent += usize::from(write == DatagramWrite::Sent),
                 Err(error) if is_reported_icmp_error(&error) => {}
@@ -8759,7 +9024,7 @@ impl MainMioMultiSender {
                 Err(error) => return Err(error),
             }
             let pending = self.pending.pop_front().expect("front was checked");
-            if self.spare.len() < self.pending_capacity() {
+            if self.spare.len() < capacity {
                 self.spare.push(pending.datagram.bytes);
             }
         }

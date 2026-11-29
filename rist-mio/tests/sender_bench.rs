@@ -22,7 +22,7 @@
 //! Environment: `RIST_SENDER_BENCH_PACKETS` (default 200000 per round).
 
 use rist_core::{CongestionControlMode, MainSenderCore, RecoveryConfig};
-use rist_mio::MainMioSender;
+use rist_mio::{MainMioMultiSender, MainMioSender};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,4 +141,129 @@ fn sender_path() {
         std::hint::black_box(sender.send_payload_meta(&PAYLOAD, 0, now).unwrap());
     });
     // END new-api
+}
+
+fn measure_fanout(name: &str, peers: usize, mut send: impl FnMut(Instant) -> usize) {
+    let start = Instant::now();
+    let mut now = start;
+    for _ in 0..200 {
+        now += GAP;
+        assert_eq!(send(now), peers);
+    }
+    let fanout_packets: u64 = std::env::var("RIST_FANOUT_PACKETS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2_000);
+    let total_datagrams = fanout_packets * peers as u64;
+    let mut best = f64::MAX;
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for _ in 0..5 {
+        let started = Instant::now();
+        for _ in 0..fanout_packets {
+            now += GAP;
+            std::hint::black_box(send(now));
+        }
+        best = best.min(started.elapsed().as_nanos() as f64 / total_datagrams as f64);
+    }
+    let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    let cores_per_gbit = best * 1e9 / (1316.0 * 8.0) / 1e9;
+    let gbit_per_core = 1.0 / cores_per_gbit;
+    println!(
+        "FANOUT case={name:<28} peers={peers:<3} ns_per_dgram={best:>7.1} allocs_per_pkt={:.3} cores_per_gbit={cores_per_gbit:.3} gbit_per_core={gbit_per_core:>5.2}",
+        allocations as f64 / (5 * fanout_packets) as f64
+    );
+}
+
+#[test]
+#[ignore]
+fn multi_sender_fanout_100() {
+    use rist_core::advanced::MAIN_ADVANCED_CAPABILITIES;
+    use rist_core::packet::gre::GreKeepalive;
+    use rist_core::packet::rtcp::NackMode;
+    use rist_core::{MainReceiverCore, PskKey, RecoveryTuning};
+
+    const PEERS: usize = 100;
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let sinks: Vec<UdpSocket> = (0..PEERS)
+        .map(|_| UdpSocket::bind(local).unwrap())
+        .collect();
+
+    // 1. Clear Main fan-out to 100 receivers
+    let mut clear = MainMioMultiSender::bind(local, 0x1122_3344, 1_024).unwrap();
+    clear.set_recovery_tuning(RecoveryTuning {
+        history_by_time: false,
+        ..RecoveryTuning::librist_like()
+    });
+    for sink in &sinks {
+        clear.add_peer(sink.local_addr().unwrap(), 0).unwrap();
+    }
+    measure_fanout("multi100 clear Main", PEERS, |now| {
+        clear
+            .send_payload_with(&PAYLOAD, 0, now, |_, _, _, _| {})
+            .unwrap()
+    });
+
+    // 2. AES-128 Main fan-out to 100 receivers
+    let secret = b"fanout-benchmark-secret-key";
+    let mut aes = MainMioMultiSender::bind(local, 0x1122_3346, 1_024).unwrap();
+    aes.set_tx_key(PskKey::new(128, secret).unwrap());
+    aes.set_recovery_tuning(RecoveryTuning {
+        history_by_time: false,
+        ..RecoveryTuning::librist_like()
+    });
+    for sink in &sinks {
+        aes.add_peer(sink.local_addr().unwrap(), 0).unwrap();
+    }
+    measure_fanout("multi100 AES-128 Main", PEERS, |now| {
+        aes.send_payload_with(&PAYLOAD, 0, now, |_, _, _, _| {})
+            .unwrap()
+    });
+
+    // 3. Advanced Direct + LZ4 + AES-128 fan-out to 100 receivers
+    let mut adv = MainMioMultiSender::bind(local, 0x1122_3348, 1_024).unwrap();
+    adv.enable_advanced();
+    adv.set_advanced_compression(true);
+    adv.set_tx_key(PskKey::new(128, secret).unwrap());
+    adv.set_recovery_tuning(RecoveryTuning {
+        history_by_time: false,
+        ..RecoveryTuning::librist_like()
+    });
+    let sender_addr = adv.local_addr().unwrap();
+    let mut keepalive = GreKeepalive::librist_default([0; 6]);
+    keepalive.json = &MAIN_ADVANCED_CAPABILITIES;
+    let mut legs: Vec<MainReceiverCore> = Vec::with_capacity(PEERS);
+    for sink in &sinks {
+        adv.add_peer(sink.local_addr().unwrap(), 0).unwrap();
+        let mut leg = MainReceiverCore::new(0x1122_3348, "bench", NackMode::Range);
+        leg.set_tx_key(PskKey::new(128, secret).unwrap());
+        sink.send_to(&leg.build_feedback().bytes, sender_addr)
+            .unwrap();
+        sink.send_to(&leg.build_keepalive(keepalive).bytes, sender_addr)
+            .unwrap();
+        legs.push(leg);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut next_resend = Instant::now() + Duration::from_millis(200);
+    let mut scratch = [0u8; 2048];
+    while (0..PEERS).any(|peer| adv.peer_uses_advanced(peer) != Some(true)) {
+        adv.service(Instant::now(), 0, &mut scratch).unwrap();
+        let now = Instant::now();
+        assert!(now < deadline, "peers did not negotiate Direct");
+        if now >= next_resend {
+            for (peer, (sink, leg)) in sinks.iter().zip(&mut legs).enumerate() {
+                if adv.peer_uses_advanced(peer) != Some(true) {
+                    sink.send_to(&leg.build_feedback().bytes, sender_addr)
+                        .unwrap();
+                    sink.send_to(&leg.build_keepalive(keepalive).bytes, sender_addr)
+                        .unwrap();
+                }
+            }
+            next_resend = now + Duration::from_millis(200);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    measure_fanout("multi100 Adv+LZ4+AES128", PEERS, |now| {
+        adv.send_payload_with(&PAYLOAD, 0, now, |_, _, _, _| {})
+            .unwrap()
+    });
 }

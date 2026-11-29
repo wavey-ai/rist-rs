@@ -355,6 +355,11 @@ impl MainPeerPayload<'_> {
         self.framing.source_port
     }
 
+    /// The shared encoded RTP packet payload used for clear multi-peer fan-out.
+    pub fn rtp_bytes(&self) -> &[u8] {
+        self.rtp
+    }
+
     /// Send this media in another profile while keeping the shared RTP history
     /// and the receiving leg's send counters.
     pub fn send_advanced_with<R, E>(
