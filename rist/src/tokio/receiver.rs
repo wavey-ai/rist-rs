@@ -29,7 +29,7 @@ unsafe extern "C" fn stats_callback(
     let stats_slot = unsafe { &*(arg as *const Mutex<Option<ReceiverStats>>) };
     let stats = unsafe { &*stats_container };
     if stats.stats_type == rist_sys::rist_stats_type_RIST_STATS_RECEIVER_FLOW {
-        let receiver_stats = ReceiverStats::from(unsafe { &stats.stats.receiver_flow });
+        let receiver_stats = unsafe { ReceiverStats::from_callback(&stats.stats.receiver_flow) };
         if let Ok(mut guard) = stats_slot.lock() {
             *guard = Some(receiver_stats);
         }
@@ -54,9 +54,15 @@ impl ReceiverWorker {
     ) -> Result<Self> {
         // Parsing and allocation happen before callback registration.
         let mut peer_config = crate::ffi::ParsedPeerConfig::parse(url)?;
-        peer_config.configure(|config| {
-            options.apply_to_peer_config(config);
-        });
+        peer_config.configure(|config| options.apply_to_peer_config(config))?;
+        let settings = peer_config.settings();
+        let effective_profile =
+            crate::ffi::requested_peer_profile(settings).unwrap_or(profile.to_raw());
+        crate::ffi::validate_receiver_peer_address(
+            settings,
+            effective_profile,
+            crate::librist_versions().0.to_bytes(),
+        )?;
 
         let mut ctx = ptr::null_mut();
         let ret =

@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_RECEIVER_WINDOW_PACKETS: usize = 8_192;
@@ -15,6 +16,9 @@ pub struct SavedPacket {
     pub retry_count: u32,
     pub last_retry_at: Option<Instant>,
     pub payload_len: usize,
+    pub(crate) source_ntp: u64,
+    pub(crate) virtual_source_port: Option<NonZeroU16>,
+    pub(crate) insertion: u64,
     /// Exact bytes accepted for transmission. Retries must reuse this buffer.
     pub payload: Vec<u8>,
 }
@@ -30,7 +34,11 @@ pub struct SenderHistory {
     mask: usize,
     len: usize,
     retention: Duration,
+    librist_expiry: bool,
+    minimum_packets: usize,
     max_packets: usize,
+    order: VecDeque<(u32, u64)>,
+    insertion: u64,
 }
 
 /// Restores wire order before a recovered RIST payload is exposed as bytes.
@@ -97,8 +105,16 @@ pub struct OrderedPayloadBuffer {
     pending: BTreeMap<u64, PendingPayload>,
     max_pending_packets: usize,
     reorder_delay: Duration,
+    scaling_window: Option<Duration>,
+    playout_age_window: Option<Duration>,
+    stale_discards: Vec<u32>,
+    stale_dropped: u64,
+    stale_run: u8,
+    reanchor_window: Option<Duration>,
     overflow: OverflowPolicy,
     stats: OrderedStats,
+    flow_buffer_start: bool,
+    discontinuity: bool,
     /// Consecutive pushes far behind the release point, and the last of
     /// them (see [`RESYNC_LATE_RUN`]).
     late_run: u32,
@@ -140,7 +156,77 @@ pub const RESYNC_HORIZON: u32 = 1 << 15;
 #[derive(Debug, Clone)]
 struct PendingPayload {
     arrival: Instant,
+    deadline: Option<PlayoutDeadline>,
     payload: ReceivedPayload,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlayoutDeadline {
+    original: Instant,
+    packet_time: Option<Instant>,
+    arrived_at: Instant,
+}
+
+/// The live recovery window and its scheduled change during ordered playout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiveBufferState {
+    pub window: Duration,
+    pub scaling: bool,
+    pub next_update: Option<Instant>,
+}
+
+impl PlayoutDeadline {
+    fn contiguous(self, scaling_window: Option<Duration>) -> Instant {
+        self.packet_time
+            .zip(scaling_window)
+            .and_then(|(time, window)| time.checked_add(window))
+            .map_or(self.original, |adjusted| self.original.min(adjusted))
+    }
+
+    fn fixed(original: Instant, arrived_at: Instant) -> Self {
+        Self {
+            original,
+            packet_time: None,
+            arrived_at,
+        }
+    }
+
+    fn ready_at(
+        self,
+        gap: bool,
+        scaling_window: Option<Duration>,
+        age_window: Option<Duration>,
+    ) -> Instant {
+        let scheduled = if gap {
+            self.original
+        } else {
+            self.contiguous(scaling_window)
+        };
+        let age_deadline = age_window.and_then(|window| {
+            let limit = if gap {
+                strict_age_limit(window.saturating_mul(2))
+            } else {
+                receive_age_limit(window)
+            };
+            self.arrived_at.checked_add(limit)
+        });
+        age_deadline.map_or(scheduled, |deadline| scheduled.min(deadline))
+    }
+
+    fn is_stale(self, now: Instant, window: Option<Duration>) -> bool {
+        window.is_some_and(|window| {
+            now.saturating_duration_since(self.arrived_at) > window.saturating_mul(2)
+        })
+    }
+}
+
+fn strict_age_limit(window: Duration) -> Duration {
+    window.saturating_add(Duration::from_nanos(1))
+}
+
+pub(crate) fn receive_age_limit(window: Duration) -> Duration {
+    // A packet at exactly 110% is still within the librist window.
+    strict_age_limit(window.saturating_add(window / 10))
 }
 
 /// What an [`OrderedPayloadBuffer`] does when more than its bound is held.
@@ -169,6 +255,41 @@ pub enum OrderedPush {
     /// Behind the release point: dropped and counted in
     /// [`OrderedStats::late_dropped`].
     Late,
+}
+
+/// Metadata for one packet released by ordered playout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderedRelease {
+    pub payload: ReceivedPayload,
+    /// Playout skipped an unresolved wire gap immediately before this packet.
+    pub discontinuity: bool,
+    /// This is the first release after buffer initialization or a restart.
+    pub flow_buffer_start: bool,
+}
+
+trait OrderedOutput {
+    fn len(&self) -> usize;
+    fn push_release(&mut self, release: OrderedRelease);
+}
+
+impl OrderedOutput for Vec<OrderedRelease> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn push_release(&mut self, release: OrderedRelease) {
+        self.push(release);
+    }
+}
+
+impl OrderedOutput for Vec<ReceivedPayload> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn push_release(&mut self, release: OrderedRelease) {
+        self.push(release.payload);
+    }
 }
 
 /// Counters of an [`OrderedPayloadBuffer`].
@@ -250,8 +371,16 @@ impl OrderedPayloadBuffer {
             pending: BTreeMap::new(),
             max_pending_packets: max_pending_packets.max(1),
             reorder_delay,
+            scaling_window: None,
+            playout_age_window: None,
+            stale_discards: Vec::new(),
+            stale_dropped: 0,
+            stale_run: 0,
+            reanchor_window: None,
             overflow,
             stats: OrderedStats::default(),
+            flow_buffer_start: true,
+            discontinuity: false,
             late_run: 0,
             late_run_last: 0,
             startup_hold: Duration::ZERO,
@@ -293,8 +422,35 @@ impl OrderedPayloadBuffer {
     pub fn reset(&mut self) {
         self.next = None;
         self.pending.clear();
+        self.stale_discards.clear();
+        self.stale_run = 0;
+        self.reanchor_window = None;
         self.late_run = 0;
         self.startup_until = None;
+        self.flow_buffer_start = true;
+        self.discontinuity = false;
+    }
+
+    /// Move the cursor of an established flow to a known discontinuity.
+    /// Discard held packets and mark the first new release without starting a new flow.
+    pub fn begin_discontinuity(&mut self, sequence: u32) {
+        self.reset();
+        self.next = Some(u64::from(sequence) + (1u64 << 32));
+        self.flow_buffer_start = false;
+        self.discontinuity = true;
+        self.stats.resyncs += 1;
+    }
+
+    /// Buffer window when 101 consecutive stale releases requested a restart.
+    pub fn reanchor_window(&self) -> Option<Duration> {
+        self.reanchor_window
+    }
+
+    /// Restart an established flow at the first eligible original payload.
+    pub fn begin_playout_reanchor(&mut self, sequence: u32) {
+        self.reset();
+        self.next = Some(u64::from(sequence) + (1u64 << 32));
+        self.stats.resyncs += 1;
     }
 
     /// Inserts one arrival and returns every newly contiguous payload in wire
@@ -321,6 +477,37 @@ impl OrderedPayloadBuffer {
         Ok(ready)
     }
 
+    /// Inserts one packet with a playout deadline. The packet waits until
+    /// its deadline even if the preceding packet has already been released.
+    /// A missing predecessor can be recovered until this packet becomes due.
+    /// The configured overflow policy still applies.
+    pub fn push_timed_at(
+        &mut self,
+        payload: ReceivedPayload,
+        arrival: Instant,
+        release_at: Instant,
+    ) -> Result<Vec<ReceivedPayload>, OrderedPayloadBufferError> {
+        let mut ready = Vec::new();
+        self.push_timed_into(payload, arrival, release_at, &mut ready)?;
+        Ok(ready)
+    }
+
+    /// [`Self::push_timed_at`] appending ready payloads to a reusable buffer.
+    pub fn push_timed_into(
+        &mut self,
+        payload: ReceivedPayload,
+        arrival: Instant,
+        release_at: Instant,
+        out: &mut Vec<ReceivedPayload>,
+    ) -> Result<OrderedPush, OrderedPayloadBufferError> {
+        self.push_with_release(
+            payload,
+            arrival,
+            Some(PlayoutDeadline::fixed(release_at, arrival)),
+            out,
+        )
+    }
+
     /// [`Self::push_at`] appending to `out`, so a caller that reuses `out`
     /// allocates nothing per packet. On `Err` nothing was appended.
     pub fn push_into(
@@ -329,16 +516,108 @@ impl OrderedPayloadBuffer {
         now: Instant,
         out: &mut Vec<ReceivedPayload>,
     ) -> Result<OrderedPush, OrderedPayloadBufferError> {
+        self.push_with_release(payload, now, None, out)
+    }
+
+    /// [`Self::push_into`] with metadata for every released payload.
+    pub fn push_with_metadata_into(
+        &mut self,
+        payload: ReceivedPayload,
+        now: Instant,
+        out: &mut Vec<OrderedRelease>,
+    ) -> Result<OrderedPush, OrderedPayloadBufferError> {
+        self.push_with_release(payload, now, None, out)
+    }
+
+    /// [`Self::push_timed_into`] with metadata for every released payload.
+    pub fn push_timed_with_metadata_into(
+        &mut self,
+        payload: ReceivedPayload,
+        arrival: Instant,
+        release_at: Instant,
+        out: &mut Vec<OrderedRelease>,
+    ) -> Result<OrderedPush, OrderedPayloadBufferError> {
+        self.push_with_release(
+            payload,
+            arrival,
+            Some(PlayoutDeadline::fixed(release_at, arrival)),
+            out,
+        )
+    }
+
+    /// Queues a timed packet with its local playout clock base before the
+    /// recovery window was added. Rescaling can advance contiguous playout.
+    pub fn push_adjustable_with_metadata_into(
+        &mut self,
+        payload: ReceivedPayload,
+        arrival: Instant,
+        packet_time: Instant,
+        release_at: Instant,
+        out: &mut Vec<OrderedRelease>,
+    ) -> Result<OrderedPush, OrderedPayloadBufferError> {
+        let deadline = PlayoutDeadline {
+            original: release_at,
+            packet_time: Some(packet_time),
+            arrived_at: arrival,
+        };
+        self.push_with_release(payload, arrival, Some(deadline), out)
+    }
+
+    /// The current recovery window while the flow resizes. The original
+    /// deadline still bounds every queued packet, including gap skipping.
+    pub fn set_scaling_window(&mut self, window: Option<Duration>) {
+        self.scaling_window = window;
+        self.playout_age_window = None;
+    }
+
+    /// Apply a receive window to timed packets. A contiguous packet can
+    /// release after 110% of the window. A packet older than twice the window
+    /// is dropped, including the first packet beyond a gap.
+    pub fn set_playout_buffer(&mut self, state: Option<ReceiveBufferState>) {
+        self.scaling_window = state
+            .filter(|state| state.scaling)
+            .map(|state| state.window);
+        self.playout_age_window = state
+            .map(|state| state.window)
+            .filter(|window| !window.is_zero());
+    }
+
+    /// Wire sequences dropped by residence age in the most recent push or
+    /// release operation. Read these to remove the corresponding metadata.
+    pub fn stale_discards(&self) -> &[u32] {
+        &self.stale_discards
+    }
+
+    /// Total queued payloads dropped by the timed residence-age limit.
+    pub fn stale_dropped(&self) -> u64 {
+        self.stale_dropped
+    }
+
+    fn push_with_release(
+        &mut self,
+        payload: ReceivedPayload,
+        now: Instant,
+        deadline: Option<PlayoutDeadline>,
+        out: &mut impl OrderedOutput,
+    ) -> Result<OrderedPush, OrderedPayloadBufferError> {
+        self.stale_discards.clear();
         let before = out.len();
         if payload.duplicate {
             self.stats.duplicates += 1;
             if self.is_lowest_held(payload.sequence) {
                 // The first packet again: nothing came before it.
-                self.end_startup(out);
+                self.end_startup(now, out);
             }
             return Ok(Self::outcome(out.len() > before, OrderedPush::Duplicate));
         }
         let sequence = payload.sequence;
+        if self.reanchor_window.is_some() {
+            if payload.recovered {
+                self.stats.late_dropped += 1;
+                return Ok(OrderedPush::Late);
+            }
+            self.begin_playout_reanchor(sequence);
+        }
         if self.next.is_none() {
             let key = u64::from(sequence) + (1u64 << 32);
             let hold = self.startup_hold();
@@ -355,7 +634,7 @@ impl OrderedPayloadBuffer {
             }
         }
         let payload = if self.startup_until.is_some() {
-            match self.push_startup(payload, now, out)? {
+            match self.push_startup(payload, now, deadline, out)? {
                 Ok(push) => return Ok(push),
                 // Not part of this start: the hold is over, carry on as usual.
                 Err(payload) => payload,
@@ -363,7 +642,7 @@ impl OrderedPayloadBuffer {
         } else {
             payload
         };
-        let pushed = self.push_after_start(payload, now, out)?;
+        let pushed = self.push_after_start(payload, now, deadline, out)?;
         Ok(Self::outcome(out.len() > before, pushed))
     }
 
@@ -382,9 +661,9 @@ impl OrderedPayloadBuffer {
 
     /// Ends the startup hold: the lowest held payload is the start, and
     /// what follows it is released up to the first gap.
-    fn end_startup(&mut self, out: &mut Vec<ReceivedPayload>) {
+    fn end_startup(&mut self, now: Instant, out: &mut impl OrderedOutput) {
         if self.startup_until.take().is_some() {
-            self.drain_into(out);
+            self.drain_into(Some(now), out);
         }
     }
 
@@ -396,7 +675,8 @@ impl OrderedPayloadBuffer {
         &mut self,
         payload: ReceivedPayload,
         now: Instant,
-        out: &mut Vec<ReceivedPayload>,
+        deadline: Option<PlayoutDeadline>,
+        out: &mut impl OrderedOutput,
     ) -> Result<Result<OrderedPush, ReceivedPayload>, OrderedPayloadBufferError> {
         let before = out.len();
         let lowest = self.next.expect("a startup hold has a lowest held key");
@@ -407,7 +687,7 @@ impl OrderedPayloadBuffer {
         } else {
             let below = distance.wrapping_neg();
             if below > STARTUP_REACH {
-                self.end_startup(out);
+                self.end_startup(now, out);
                 return Ok(Err(payload));
             }
             lowest - u64::from(below)
@@ -415,7 +695,7 @@ impl OrderedPayloadBuffer {
         if self.pending.contains_key(&key) {
             self.stats.duplicates += 1;
             if key == lowest {
-                self.end_startup(out);
+                self.end_startup(now, out);
             }
             return Ok(Ok(Self::outcome(
                 out.len() > before,
@@ -427,8 +707,14 @@ impl OrderedPayloadBuffer {
             .range(key..)
             .next()
             .map_or(now, |(_, held)| held.arrival.min(now));
-        self.pending
-            .insert(key, PendingPayload { arrival, payload });
+        self.pending.insert(
+            key,
+            PendingPayload {
+                arrival,
+                deadline,
+                payload,
+            },
+        );
         self.stats.held_max = self.stats.held_max.max(self.pending.len() as u64);
         if key < lowest {
             self.next = Some(key);
@@ -444,14 +730,14 @@ impl OrderedPayloadBuffer {
             }
             self.next = Some(lowest - u64::from(lowest_sequence));
             self.startup_until = None;
-            self.drain_into(out);
+            self.drain_into(Some(now), out);
         } else if self.pending.len() > self.max_pending_packets
             || self.startup_until.is_some_and(|until| now >= until)
         {
             if self.pending.len() <= self.max_pending_packets {
                 self.stats.startup_timeouts += 1;
             }
-            self.end_startup(out);
+            self.end_startup(now, out);
         }
         if self.startup_until.is_none() {
             self.bound_and_expire(key, sequence, now, out)?;
@@ -464,7 +750,8 @@ impl OrderedPayloadBuffer {
         &mut self,
         payload: ReceivedPayload,
         now: Instant,
-        out: &mut Vec<ReceivedPayload>,
+        deadline: Option<PlayoutDeadline>,
+        out: &mut impl OrderedOutput,
     ) -> Result<OrderedPush, OrderedPayloadBufferError> {
         let sequence = payload.sequence;
         let mut next = *self.next.get_or_insert(u64::from(sequence) + (1u64 << 32));
@@ -484,21 +771,26 @@ impl OrderedPayloadBuffer {
                     });
                 }
                 OverflowPolicy::SkipOldestGap => {
-                    self.flush_all_into(out);
+                    self.flush_all_to(out);
                     next = u64::from(sequence) + (1u64 << 32);
                     self.next = Some(next);
                     distance = 0;
                     self.late_run = 0;
                     self.stats.resyncs += 1;
+                    self.flow_buffer_start = true;
                 }
             }
         } else {
             self.late_run = 0;
         }
-        if distance == 0 && self.pending.is_empty() {
-            out.push(payload);
+        if distance == 0
+            && self.pending.is_empty()
+            && deadline.map_or(true, |deadline| {
+                deadline.contiguous(self.scaling_window) <= now
+            })
+        {
+            self.emit(payload, out);
             self.next = Some(next + 1);
-            self.stats.released += 1;
             return Ok(OrderedPush::Released);
         }
         let key = next + u64::from(distance);
@@ -511,12 +803,18 @@ impl OrderedPayloadBuffer {
             .range(key..)
             .next()
             .map_or(now, |(_, held)| held.arrival.min(now));
-        self.pending
-            .insert(key, PendingPayload { arrival, payload });
+        self.pending.insert(
+            key,
+            PendingPayload {
+                arrival,
+                deadline,
+                payload,
+            },
+        );
         self.stats.held_max = self.stats.held_max.max(self.pending.len() as u64);
 
         let before = out.len();
-        self.drain_into(out);
+        self.drain_into(Some(now), out);
         self.bound_and_expire(key, sequence, now, out)?;
         Ok(if out.len() > before {
             OrderedPush::Released
@@ -533,13 +831,17 @@ impl OrderedPayloadBuffer {
         key: u64,
         sequence: u32,
         now: Instant,
-        out: &mut Vec<ReceivedPayload>,
+        out: &mut impl OrderedOutput,
     ) -> Result<(), OrderedPayloadBufferError> {
+        if self.reanchor_window.is_some() {
+            // The stale run already made room and ended this output pass.
+            return Ok(());
+        }
         let before = out.len();
         if self.pending.len() > self.max_pending_packets {
             // A gap whose deadline has passed is skipped before the bound
             // decides.
-            self.release_expired_into(now, out);
+            self.release_expired_to(now, out);
         }
         while self.pending.len() > self.max_pending_packets {
             match self.overflow {
@@ -554,12 +856,12 @@ impl OrderedPayloadBuffer {
                     });
                 }
                 OverflowPolicy::SkipOldestGap => {
-                    self.skip_to_first(out);
+                    self.skip_to_first(None, out);
                 }
             }
         }
         if out.len() == before {
-            self.release_expired_into(now, out);
+            self.release_expired_to(now, out);
         }
         Ok(())
     }
@@ -595,28 +897,75 @@ impl OrderedPayloadBuffer {
     /// [`Self::release_expired`] appending to `out`. Returns the number of
     /// sequences skipped.
     pub fn release_expired_into(&mut self, now: Instant, out: &mut Vec<ReceivedPayload>) -> u64 {
+        self.stale_discards.clear();
+        self.release_expired_to(now, out)
+    }
+
+    /// [`Self::release_expired_into`] with metadata for each release.
+    pub fn release_expired_with_metadata_into(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<OrderedRelease>,
+    ) -> u64 {
+        self.stale_discards.clear();
+        self.release_expired_to(now, out)
+    }
+
+    fn release_expired_to(&mut self, now: Instant, out: &mut impl OrderedOutput) -> u64 {
+        let was_waiting_for_anchor = self.reanchor_window.is_some();
         if self.startup_until.is_some_and(|until| now >= until) {
             self.stats.startup_timeouts += 1;
-            self.end_startup(out);
+            self.end_startup(now, out);
+        } else if self.startup_until.is_none() {
+            self.drain_into(Some(now), out);
         }
         let mut skipped = 0;
-        while let Some(Some(deadline)) = self.first_gap_deadline() {
-            if now < deadline {
+        while let Some(deadline) = self.next_deadline() {
+            if now < deadline || (!was_waiting_for_anchor && self.reanchor_window.is_some()) {
                 break;
             }
-            skipped += self.skip_to_first(out);
+            skipped += self.skip_to_first(Some(now), out);
         }
         skipped
     }
 
-    /// When the gap at the release point is given up (or the startup hold
-    /// ends): `None` when nothing is held, `Some(None)` when never.
-    fn first_gap_deadline(&self) -> Option<Option<Instant>> {
-        let (_, held) = self.pending.first_key_value()?;
+    /// The next playout deadline, gap timeout, or end of the startup hold.
+    /// Returns `None` when nothing is held or the gap delay is unbounded.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.next_deadline_with_windows(self.scaling_window, self.playout_age_window)
+    }
+
+    /// [`Self::next_deadline`] with a current window supplied by the caller.
+    pub fn next_deadline_with_scaling_window(&self, window: Option<Duration>) -> Option<Instant> {
+        self.next_deadline_with_windows(window, None)
+    }
+
+    /// Next deadline given the transport's current receive buffer state.
+    pub fn next_deadline_with_playout_buffer(
+        &self,
+        state: Option<ReceiveBufferState>,
+    ) -> Option<Instant> {
+        let scaling = state
+            .filter(|state| state.scaling)
+            .map(|state| state.window);
+        let age = state
+            .map(|state| state.window)
+            .filter(|window| !window.is_zero());
+        self.next_deadline_with_windows(scaling, age)
+    }
+
+    fn next_deadline_with_windows(
+        &self,
+        scaling: Option<Duration>,
+        age: Option<Duration>,
+    ) -> Option<Instant> {
+        let (&first, held) = self.pending.first_key_value()?;
         if let Some(until) = self.startup_until {
-            return Some(Some(until));
+            return Some(until);
         }
-        Some(held.arrival.checked_add(self.reorder_delay))
+        held.deadline
+            .map(|deadline| deadline.ready_at(Some(first) != self.next, scaling, age))
+            .or_else(|| held.arrival.checked_add(self.reorder_delay))
     }
 
     /// Releases everything held in order, skipping every gap (counted): for
@@ -628,23 +977,55 @@ impl OrderedPayloadBuffer {
     }
 
     pub fn flush_all_into(&mut self, out: &mut Vec<ReceivedPayload>) -> u64 {
+        self.stale_discards.clear();
+        self.flush_all_to(out)
+    }
+
+    /// [`Self::flush_all_into`] with metadata for each release.
+    pub fn flush_all_with_metadata_into(&mut self, out: &mut Vec<OrderedRelease>) -> u64 {
+        self.stale_discards.clear();
+        self.flush_all_to(out)
+    }
+
+    fn flush_all_to(&mut self, out: &mut impl OrderedOutput) -> u64 {
         let mut skipped = 0;
         while !self.pending.is_empty() {
-            skipped += self.skip_to_first(out);
+            skipped += self.skip_to_first(None, out);
         }
         skipped
     }
 
-    /// When [`Self::release_expired`] next skips a gap (the arrival of the
-    /// first payload after the gap plus the reorder delay) or ends the
-    /// startup hold. `None` when nothing is held or the delay is unbounded.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.first_gap_deadline().flatten()
+    /// Estimates the arrival-mode playout time of a retransmitted packet
+    /// from the deadlines and sequence distances of its buffered neighbors.
+    pub fn interpolated_playout_deadline(&self, sequence: u32) -> Option<Instant> {
+        let next = self.next?;
+        let distance = sequence.wrapping_sub(next as u32);
+        let key = if distance < 1 << 31 {
+            next + u64::from(distance)
+        } else if self.startup_until.is_some() && distance.wrapping_neg() <= STARTUP_REACH {
+            next - u64::from(distance.wrapping_neg())
+        } else {
+            return None;
+        };
+        let (&later_key, later) = self.pending.range((key + 1)..).next()?;
+        let later = later.deadline?.original;
+        let Some((&earlier_key, earlier)) = self.pending.range(..key).next_back() else {
+            return Some(later);
+        };
+        let Some(earlier) = earlier
+            .deadline
+            .map(|deadline| deadline.original)
+            .filter(|earlier| *earlier < later)
+        else {
+            return Some(later);
+        };
+        let step = (key - earlier_key) as f64 / (later_key - earlier_key) as f64;
+        Some(earlier + (later - earlier).mul_f64(step))
     }
 
     /// Moves the release point to the first held payload and drains from
     /// there. Returns the sequences skipped.
-    fn skip_to_first(&mut self, out: &mut Vec<ReceivedPayload>) -> u64 {
+    fn skip_to_first(&mut self, now: Option<Instant>, out: &mut impl OrderedOutput) -> u64 {
         let Some((&first, _)) = self.pending.first_key_value() else {
             return 0;
         };
@@ -655,29 +1036,97 @@ impl OrderedPayloadBuffer {
         if skipped > 0 {
             self.stats.gaps_skipped += 1;
             self.stats.packets_skipped += skipped;
+            self.discontinuity = true;
         }
         self.next = Some(first);
-        self.drain_into(out);
+        self.drain_into(now, out);
         skipped
     }
 
-    fn drain_into(&mut self, out: &mut Vec<ReceivedPayload>) {
+    fn drain_into(&mut self, now: Option<Instant>, out: &mut impl OrderedOutput) {
         let Some(mut next) = self.next else {
             return;
         };
         while let Some(entry) = self.pending.first_entry() {
-            if *entry.key() != next {
+            if *entry.key() != next
+                || now
+                    .zip(entry.get().deadline.map(|deadline| {
+                        deadline.ready_at(false, self.scaling_window, self.playout_age_window)
+                    }))
+                    .is_some_and(|(now, deadline)| now < deadline)
+            {
                 break;
             }
-            out.push(entry.remove().payload);
-            self.stats.released += 1;
+            let held = entry.remove();
+            if now
+                .zip(held.deadline)
+                .is_some_and(|(now, deadline)| deadline.is_stale(now, self.playout_age_window))
+            {
+                self.stale_discards.push(held.payload.sequence);
+                self.stale_dropped += 1;
+                // The discarded sequence still advances the output cursor.
+                self.discontinuity = false;
+                self.stale_run += 1;
+                if self.stale_run == 101 {
+                    self.stale_run = 0;
+                    if self.reanchor_window.is_none() {
+                        self.reanchor_window = self.playout_age_window;
+                        next += 1;
+                        break;
+                    }
+                }
+            } else {
+                self.emit(held.payload, out);
+            }
             next += 1;
         }
         self.next = Some(next);
     }
 
+    fn emit(&mut self, payload: ReceivedPayload, out: &mut impl OrderedOutput) {
+        self.stale_run = 0;
+        self.stats.released += 1;
+        out.push_release(OrderedRelease {
+            payload,
+            discontinuity: std::mem::take(&mut self.discontinuity),
+            flow_buffer_start: std::mem::take(&mut self.flow_buffer_start),
+        });
+    }
+
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Tests whether a wire sequence is still buffered. Adapters can use
+    /// this to keep side metadata only for packets the buffer retained.
+    pub fn holds_wire_sequence(&self, sequence: u32) -> bool {
+        self.held_key(sequence)
+            .is_some_and(|key| self.pending.contains_key(&key))
+    }
+
+    /// Removes a retained packet without advancing established playout.
+    /// During an unknown-start hold the lowest remaining packet becomes the
+    /// provisional start. Removing the last packet cancels that hold.
+    pub fn discard_held_wire_sequence(&mut self, sequence: u32) -> bool {
+        let Some(key) = self.held_key(sequence) else {
+            return false;
+        };
+        if self.pending.remove(&key).is_none() {
+            return false;
+        }
+        if self.startup_until.is_some() && self.next == Some(key) {
+            self.next = self.pending.first_key_value().map(|(&first, _)| first);
+            if self.next.is_none() {
+                self.startup_until = None;
+            }
+        }
+        true
+    }
+
+    fn held_key(&self, sequence: u32) -> Option<u64> {
+        let next = self.next?;
+        let distance = sequence.wrapping_sub(next as u32);
+        (distance < 1 << 31).then_some(next + u64::from(distance))
     }
 
     pub fn next_sequence(&self) -> Option<u32> {
@@ -742,23 +1191,49 @@ impl SenderHistory {
             mask: capacity.saturating_sub(1),
             len: 0,
             retention: Duration::ZERO,
+            librist_expiry: false,
+            minimum_packets: capacity,
             max_packets: capacity,
+            order: VecDeque::new(),
+            insertion: 0,
         }
     }
 
-    /// Keeps every packet for at least `retention` after it was sent: an
-    /// insert that would evict a younger packet doubles the history first,
-    /// up to `max_packets` (rounded up to a power of two), and never past
+    /// Tries to keep packets for at least `retention` after sending. The
+    /// ring doubles when the next index bit separates a collision with a
+    /// younger packet, up to `max_packets` (rounded up to a power of two)
+    /// and never past
     /// [`MAX_ADDRESSABLE_HISTORY`]: a NACK names 16-bit sequences, so a
     /// packet further behind the newest cannot be requested and a larger
-    /// table would only hold memory. Zero retention (the default) keeps the
-    /// fixed packet count of [`Self::new`], which is never shrunk. A
-    /// history created with zero packets stays disabled.
+    /// table would only hold memory. When possible a vacant index reuses a
+    /// buffer from outside the retained interval with additional headroom.
+    /// Zero retention (the default) uses a fixed packet count. A history
+    /// created with zero packets stays disabled.
     pub fn set_retention(&mut self, retention: Duration, max_packets: usize) {
+        self.set_retention_limit(retention, max_packets.min(MAX_ADDRESSABLE_HISTORY));
+    }
+
+    pub(crate) fn set_retention_limit(&mut self, retention: Duration, max_packets: usize) {
+        if self.retention.is_zero() && !retention.is_zero() {
+            debug_assert!(self.order.is_empty());
+            self.order.extend(self.slots.iter().filter_map(|slot| {
+                slot.as_ref()
+                    .map(|packet| (packet.sequence, packet.insertion))
+            }));
+            self.order
+                .make_contiguous()
+                .sort_unstable_by_key(|&(_, insertion)| insertion);
+        } else if retention.is_zero() {
+            self.order.clear();
+        }
         self.retention = retention;
-        self.max_packets = max_packets
-            .min(MAX_ADDRESSABLE_HISTORY)
-            .max(self.slots.len());
+        self.librist_expiry = false;
+        self.max_packets = max_packets.max(self.minimum_packets);
+    }
+
+    pub(crate) fn set_librist_retention(&mut self, retention: Duration, max_packets: usize) {
+        self.set_retention_limit(retention, max_packets);
+        self.librist_expiry = !retention.is_zero();
     }
 
     pub fn retention(&self) -> Duration {
@@ -769,20 +1244,17 @@ impl SenderHistory {
         if self.slots.is_empty() {
             return;
         }
-        while self.evicts_young(sequence, now) && self.slots.len() < self.max_packets {
-            self.grow();
-        }
+        let (index, _) = self.prepare_slot(sequence, now);
         let payload = payload.into();
-        let slot = &mut self.slots[sequence as usize & self.mask];
-        if slot.is_none() {
-            self.len += 1;
-        }
-        *slot = Some(SavedPacket {
+        self.slots[index] = Some(SavedPacket {
             sequence,
             inserted_at: now,
             retry_count: 0,
             last_retry_at: None,
             payload_len: payload.len(),
+            source_ntp: 0,
+            virtual_source_port: None,
+            insertion: self.insertion,
             payload,
         });
     }
@@ -798,51 +1270,135 @@ impl SenderHistory {
         now: Instant,
         encode: impl FnOnce(&mut Vec<u8>),
     ) -> Option<&SavedPacket> {
+        self.insert_with_media_metadata(sequence, now, 0, None, encode)
+    }
+
+    pub(crate) fn insert_with_media_metadata(
+        &mut self,
+        sequence: u32,
+        now: Instant,
+        source_ntp: u64,
+        virtual_source_port: Option<NonZeroU16>,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) -> Option<&SavedPacket> {
         if self.slots.is_empty() {
             return None;
         }
-        while self.evicts_young(sequence, now) && self.slots.len() < self.max_packets {
-            self.grow();
-        }
-        let slot = &mut self.slots[sequence as usize & self.mask];
-        let mut buffer = match slot.take() {
-            Some(old) => {
-                let mut buffer = old.payload;
-                buffer.clear();
-                buffer
-            }
-            None => {
-                self.len += 1;
-                Vec::new()
-            }
-        };
+        let (index, mut buffer) = self.prepare_slot(sequence, now);
         encode(&mut buffer);
-        Some(slot.insert(SavedPacket {
+        Some(self.slots[index].insert(SavedPacket {
             sequence,
             inserted_at: now,
             retry_count: 0,
             last_retry_at: None,
             payload_len: buffer.len(),
+            source_ntp,
+            virtual_source_port,
+            insertion: self.insertion,
             payload: buffer,
         }))
     }
 
-    fn evicts_young(&self, sequence: u32, now: Instant) -> bool {
-        !self.retention.is_zero()
-            && self.slots[sequence as usize & self.mask]
-                .as_ref()
-                .is_some_and(|old| {
-                    old.sequence != sequence
-                        && now.saturating_duration_since(old.inserted_at) < self.retention
-                })
+    fn prepare_slot(&mut self, sequence: u32, now: Instant) -> (usize, Vec<u8>) {
+        let expired = self.librist_expiry.then(|| self.take_librist_expired(now));
+        self.grow_for(sequence, now);
+        let index = sequence as usize & self.mask;
+        let old = self.slots[index].take();
+        let mut buffer = if let Some(packet) = old {
+            packet.payload
+        } else {
+            let recycled = match expired {
+                Some(packet) => packet,
+                None if !self.retention.is_zero() && self.len >= self.minimum_packets => {
+                    self.take_expired(now, self.retention_with_headroom())
+                }
+                None => None,
+            };
+            self.len += 1;
+            recycled.map_or_else(Vec::new, |packet| packet.payload)
+        };
+        buffer.clear();
+        self.insertion = self.insertion.wrapping_add(1);
+        if !self.retention.is_zero() {
+            // Replacement can leave stale entries in the middle of the queue.
+            // Its length stays bounded even when the caller repeats or jumps
+            // sequence numbers while the oldest packet remains live.
+            if self.order.len() == self.slots.len().saturating_mul(2) {
+                self.retain_live_order();
+            }
+            self.order.push_back((sequence, self.insertion));
+        }
+        (index, buffer)
     }
 
-    /// Doubles the slot table. Entries keep their low bits, so no two land
-    /// on the same new slot.
-    fn grow(&mut self) {
-        let capacity = self.slots.len() * 2;
+    /// The pinned sender normally retires one old packet on each new send.
+    /// When the oldest age exceeds 110% of the target it can retire a second.
+    fn take_librist_expired(&mut self, now: Instant) -> Option<SavedPacket> {
+        let oldest = self.take_expired(now, self.retention)?;
+        let delay_ms = now
+            .saturating_duration_since(oldest.inserted_at)
+            .as_millis();
+        if delay_ms * 10 > self.retention.as_millis() * 11 {
+            self.take_expired(now, self.retention);
+        }
+        Some(oldest)
+    }
+
+    fn take_expired(&mut self, now: Instant, cutoff: Duration) -> Option<SavedPacket> {
+        while let Some(&(sequence, insertion)) = self.order.front() {
+            let index = sequence as usize & self.mask;
+            if let Some(packet) = &self.slots[index] {
+                if packet.insertion == insertion {
+                    if now.saturating_duration_since(packet.inserted_at) < cutoff {
+                        return None;
+                    }
+                    self.order.pop_front();
+                    self.len -= 1;
+                    return self.slots[index].take();
+                }
+            }
+            self.order.pop_front();
+        }
+        None
+    }
+
+    fn retain_live_order(&mut self) {
+        self.order.retain(|&(sequence, insertion)| {
+            self.slots[sequence as usize & self.mask]
+                .as_ref()
+                .is_some_and(|packet| packet.insertion == insertion)
+        });
+    }
+
+    fn retention_with_headroom(&self) -> Duration {
+        self.retention.saturating_add(self.retention / 8)
+    }
+
+    fn grow_for(&mut self, sequence: u32, now: Instant) {
+        let width = self.slots.len();
+        if self.retention.is_zero() || width >= self.max_packets {
+            return;
+        }
+        let Some(old) = &self.slots[sequence as usize & self.mask] else {
+            return;
+        };
+        // Grow only if the additional index bit separates the collision.
+        // A discontinuity in sequence numbering can collide even when the
+        // ring is mostly empty and must not grow it by multiple orders.
+        if ((old.sequence ^ sequence) as usize & width) == 0
+            || now.saturating_duration_since(old.inserted_at) >= self.retention
+        {
+            return;
+        }
+        let Some(capacity) = width.checked_mul(2) else {
+            return;
+        };
         let mask = capacity - 1;
-        let mut slots = vec![None; capacity];
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(capacity).is_err() {
+            return;
+        }
+        slots.resize_with(capacity, || None);
         for packet in self.slots.drain(..).flatten() {
             let index = packet.sequence as usize & mask;
             slots[index] = Some(packet);
@@ -851,11 +1407,69 @@ impl SenderHistory {
         self.mask = mask;
     }
 
+    /// Reclaim excess slots after the working history has shortened. The
+    /// extra headroom avoids alternating between two sizes at a steady rate.
+    pub(crate) fn compact(&mut self, now: Instant) {
+        let initial = self.slots.len();
+        if self.retention.is_zero() || initial <= self.minimum_packets {
+            return;
+        }
+        let cutoff = self.retention_with_headroom();
+        let librist_expiry = self.librist_expiry;
+        let recent = |packet: &Option<SavedPacket>| {
+            packet.as_ref().is_some_and(|p| {
+                librist_expiry || now.saturating_duration_since(p.inserted_at) < cutoff
+            })
+        };
+        while self.slots.len() > self.minimum_packets {
+            let half = self.slots.len() / 2;
+            let (lower, upper) = self.slots.split_at_mut(half);
+            if lower
+                .iter()
+                .zip(upper.iter())
+                .any(|(a, b)| recent(a) && recent(b))
+            {
+                break;
+            }
+            for (lower, upper) in lower.iter_mut().zip(upper.iter_mut()) {
+                let Some(upper) = upper.take() else {
+                    continue;
+                };
+                if let Some(kept) = lower {
+                    self.len -= 1;
+                    // Keep the newer packet even if both have expired.
+                    if kept.inserted_at >= upper.inserted_at {
+                        continue;
+                    }
+                }
+                *lower = Some(upper);
+            }
+            self.slots.truncate(half);
+            self.mask = half - 1;
+        }
+        if self.slots.len() != initial {
+            self.slots.shrink_to_fit();
+            self.retain_live_order();
+            self.order.shrink_to(self.slots.len().saturating_mul(2));
+        }
+    }
+
     pub fn get(&self, sequence: u32) -> Option<&SavedPacket> {
         self.slots
             .get(sequence as usize & self.mask)?
             .as_ref()
             .filter(|packet| packet.sequence == sequence)
+    }
+
+    /// Resolve a stored legacy packet after the caller mixed explicit and
+    /// automatic sequence domains. The normal legacy ring is indexed by
+    /// bits within the 16-bit RTP sequence field.
+    pub(crate) fn stored_rtp_sequence(&self, sequence: u16) -> Option<u32> {
+        self.slots
+            .get(usize::from(sequence) & self.mask)?
+            .as_ref()
+            .filter(|packet| packet.sequence as u16 == sequence)
+            .map(|packet| packet.sequence)
     }
 
     pub fn get_mut(&mut self, sequence: u32) -> Option<&mut SavedPacket> {
@@ -927,6 +1541,10 @@ pub const MAX_TRACKED_HOLE_DISTANCE: u32 = 0x7fff;
 /// Upper bound of the duplicate-detection ring of a [`MissingTracker`].
 pub const MAX_RECEIVER_WINDOW_PACKETS: usize = 1 << 20;
 
+// Bound the hole records independently of the sequence space. In Advanced
+// an old gap can stay addressable through many later gaps in the same window.
+const MAX_TRACKED_HOLES: usize = 1 << 20;
+
 /// Cumulative hole accounting of a [`MissingTracker`]. Every hole that is
 /// opened leaves through exactly one of: recovery, expiry, the address
 /// horizon, or a reset; each is counted. The counters survive
@@ -940,8 +1558,8 @@ pub struct TrackerCounters {
     /// Holes still missing when they reached the recovery age.
     pub holes_expired: u64,
     /// Missing sequences more than [`MAX_TRACKED_HOLE_DISTANCE`] behind the
-    /// highest sequence: the part of a gap beyond the horizon, and open holes
-    /// pushed past it by later packets.
+    /// highest sequence, or omitted to respect the per-gap or outstanding
+    /// hole limit.
     pub holes_unaddressable: u64,
     /// Open holes discarded by a reset (sender SSRC change or reconfiguration).
     pub holes_reset: u64,
@@ -1090,11 +1708,13 @@ struct Hole {
 /// ring used only to tell duplicates from late packets.
 #[derive(Debug, Clone)]
 pub struct MissingTracker {
+    hole_distance: u32,
     seen: Vec<u32>,
     seen_ready: bool,
     capacity: usize,
     highest: Option<u32>,
     recovery_age: Duration,
+    expiration_age: Duration,
     initial_delay: Duration,
     holes: VecDeque<Hole>,
     live: usize,
@@ -1133,11 +1753,13 @@ impl MissingTracker {
     /// Nothing is allocated until the first packet is observed.
     pub fn with_limits(window_packets: usize, recovery_age: Duration) -> Self {
         Self {
+            hole_distance: MAX_TRACKED_HOLE_DISTANCE,
             seen: Vec::new(),
             seen_ready: false,
             capacity: ring_capacity(window_packets),
             highest: None,
             recovery_age,
+            expiration_age: recovery_age,
             initial_delay: NackSchedule::default().initial_delay,
             holes: VecDeque::new(),
             live: 0,
@@ -1150,6 +1772,12 @@ impl MissingTracker {
             startup_window: Duration::ZERO,
             startup: None,
         }
+    }
+
+    pub(crate) fn with_playout_limits(window_packets: usize, recovery_age: Duration) -> Self {
+        let mut tracker = Self::with_limits(window_packets, recovery_age);
+        tracker.expiration_age = receive_age_limit(recovery_age);
+        tracker
     }
 
     /// Recovers the start of a stream for `window` after its first packet
@@ -1172,6 +1800,15 @@ impl MissingTracker {
 
     pub fn startup_window(&self) -> Duration {
         self.startup_window
+    }
+
+    pub(crate) fn set_hole_distance(&mut self, hole_distance: u32) {
+        if self.hole_distance != hole_distance {
+            self.hole_distance = hole_distance;
+            if let Some(highest) = self.highest {
+                self.prune_unaddressable(highest);
+            }
+        }
     }
 
     /// Opens holes for `from..to` (wrapping, `to` excluded) except
@@ -1233,6 +1870,12 @@ impl MissingTracker {
             self.seen = Vec::new();
         }
         self.recovery_age = recovery_age;
+        self.expiration_age = recovery_age;
+    }
+
+    pub(crate) fn reconfigure_playout(&mut self, window_packets: usize, recovery_age: Duration) {
+        self.reconfigure(window_packets, recovery_age);
+        self.expiration_age = receive_age_limit(recovery_age);
     }
 
     /// Grows the duplicate-detection ring to at least `window_packets`
@@ -1289,6 +1932,12 @@ impl MissingTracker {
         self.recovery_age
     }
 
+    pub(crate) fn set_recovery_age(&mut self, duration: Duration, now: Instant) {
+        self.recovery_age = duration;
+        self.expiration_age = receive_age_limit(duration);
+        self.expire(now);
+    }
+
     pub fn observe_at(&mut self, sequence: u32, now: Instant) -> ReceiverObservation {
         self.ensure_seen(sequence);
         self.expire(now);
@@ -1312,8 +1961,13 @@ impl MissingTracker {
         if distance != 0 && distance < (1 << 31) {
             let gap = distance - 1;
             let mut newly_missing = Vec::new();
+            self.prune_unaddressable(sequence);
             if gap > 0 {
-                let beyond = gap.saturating_sub(MAX_TRACKED_HOLE_DISTANCE);
+                let available = MAX_TRACKED_HOLES.saturating_sub(self.holes.len());
+                let limit = MAX_TRACKED_HOLE_DISTANCE
+                    .min(self.hole_distance)
+                    .min(available as u32);
+                let beyond = gap.saturating_sub(limit);
                 self.counters.holes_unaddressable += u64::from(beyond);
                 let first = highest.wrapping_add(1).wrapping_add(beyond);
                 let count = gap - beyond;
@@ -1342,13 +1996,12 @@ impl MissingTracker {
                 self.counters.holes_opened += u64::from(count);
             }
             self.highest = Some(sequence);
-            self.prune_unaddressable(sequence);
             self.mark_seen(sequence);
             return observation(sequence, false, false, newly_missing);
         }
 
         let behind = highest.wrapping_sub(sequence);
-        if behind <= MAX_TRACKED_HOLE_DISTANCE {
+        if behind <= self.hole_distance {
             if let Some(index) = self.find_hole(sequence) {
                 let hole = &mut self.holes[index];
                 if hole.status != HoleStatus::Recovered {
@@ -1381,7 +2034,7 @@ impl MissingTracker {
             let below = start.wrapping_sub(sequence);
             if now >= until {
                 self.startup = None;
-            } else if below != 0 && below <= STARTUP_REACH && behind <= MAX_TRACKED_HOLE_DISTANCE {
+            } else if below != 0 && below <= STARTUP_REACH && behind <= self.hole_distance {
                 // Below the start so far, while the start is still open:
                 // the stream began earlier than the first packet seen.
                 let new_start = if sequence <= ZERO_START_REACH {
@@ -1509,7 +2162,28 @@ impl MissingTracker {
         self.holes
             .iter()
             .find(|hole| hole.status != HoleStatus::Recovered)
-            .map(|hole| hole.first_missing_at + self.recovery_age)
+            .and_then(|hole| hole.first_missing_at.checked_add(self.expiration_age))
+    }
+
+    /// Deadline of the oldest unexpired hole eligible for the next NACK pass.
+    pub(crate) fn next_due_expiry_at(&self, now: Instant, age: Duration) -> Option<Instant> {
+        self.holes.iter().find_map(|hole| {
+            let expires = hole.first_missing_at.checked_add(age)?;
+            if expires <= now {
+                return None;
+            }
+            let due = match hole.status {
+                HoleStatus::Fresh => {
+                    now.saturating_duration_since(hole.first_missing_at) >= self.initial_delay
+                }
+                HoleStatus::Scheduled => {
+                    hole.next_due <= now || hole.copy_at.is_some_and(|at| at <= now)
+                }
+                HoleStatus::Taken => true,
+                HoleStatus::Abandoned | HoleStatus::Recovered => false,
+            };
+            due.then_some(expires)
+        })
     }
 
     /// Appends up to `limit` holes that are due for a NACK at `now` to `out`,
@@ -1540,7 +2214,7 @@ impl MissingTracker {
             let Some(index) = self.find_hole(sequence) else {
                 continue;
             };
-            let recovery_age = self.recovery_age;
+            let recovery_age = self.expiration_age;
             let hole = &mut self.holes[index];
             if hole.status != HoleStatus::Scheduled || hole.next_due != due {
                 continue;
@@ -1562,7 +2236,7 @@ impl MissingTracker {
 
         let mut index = self.fresh;
         while out.len() - start < limit && index < self.holes.len() {
-            let recovery_age = self.recovery_age;
+            let recovery_age = self.expiration_age;
             let hole = &mut self.holes[index];
             index += 1;
             if hole.status != HoleStatus::Fresh {
@@ -1702,7 +2376,7 @@ impl MissingTracker {
     fn expire(&mut self, now: Instant) {
         while let Some(front) = self.holes.front() {
             if front.status != HoleStatus::Recovered {
-                if now.saturating_duration_since(front.first_missing_at) < self.recovery_age {
+                if now.saturating_duration_since(front.first_missing_at) < self.expiration_age {
                     break;
                 }
                 self.live -= 1;
@@ -1715,7 +2389,7 @@ impl MissingTracker {
 
     fn prune_unaddressable(&mut self, highest: u32) {
         while let Some(front) = self.holes.front() {
-            if highest.wrapping_sub(front.sequence) <= MAX_TRACKED_HOLE_DISTANCE {
+            if highest.wrapping_sub(front.sequence) <= self.hole_distance {
                 break;
             }
             if front.status != HoleStatus::Recovered {
@@ -1796,7 +2470,7 @@ impl MissingTracker {
                 assert!(pair[0].first_missing_at <= pair[1].first_missing_at);
             }
             let highest = self.highest.expect("holes imply a highest sequence");
-            assert!(highest.wrapping_sub(base) <= MAX_TRACKED_HOLE_DISTANCE);
+            assert!(highest.wrapping_sub(base) <= self.hole_distance);
             assert_ne!(
                 front.status,
                 HoleStatus::Recovered,
@@ -1850,7 +2524,10 @@ fn ring_capacity(window_packets: usize) -> usize {
 
 fn too_late(hole: &Hole, now: Instant, recovery_age: Duration, min_time_left: Duration) -> bool {
     !min_time_left.is_zero()
-        && (hole.first_missing_at + recovery_age).saturating_duration_since(now) < min_time_left
+        && hole
+            .first_missing_at
+            .checked_add(recovery_age)
+            .is_some_and(|deadline| deadline.saturating_duration_since(now) < min_time_left)
 }
 
 #[cfg(test)]
@@ -1865,6 +2542,183 @@ mod tests {
             newly_missing: Vec::new(),
             payload: vec![value],
         }
+    }
+
+    #[test]
+    fn recovery_window_changes_preserve_the_original_gap_deadline() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let mut buffer = OrderedPayloadBuffer::with_reorder_delay(4, ms(120));
+        let mut out = Vec::new();
+        for (sequence, at) in [(0, now), (2, now + ms(10)), (3, now + ms(20))] {
+            buffer
+                .push_adjustable_with_metadata_into(
+                    payload(sequence, sequence as u8),
+                    at,
+                    at,
+                    at + ms(120),
+                    &mut out,
+                )
+                .unwrap();
+        }
+        buffer.set_scaling_window(Some(ms(180)));
+        assert_eq!(buffer.next_deadline(), Some(now + ms(120)));
+        buffer.set_scaling_window(Some(ms(50)));
+        assert_eq!(buffer.next_deadline(), Some(now + ms(50)));
+        assert!(out.is_empty());
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(now + ms(50), &mut out),
+            0
+        );
+        assert_eq!(out[0].payload.sequence, 0);
+        assert_eq!(buffer.next_deadline(), Some(now + ms(130)));
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(now + ms(129), &mut out),
+            0
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(now + ms(130), &mut out),
+            1
+        );
+        assert_eq!(out[1].payload.sequence, 2);
+        assert!(out[1].discontinuity);
+        assert_eq!(out[2].payload.sequence, 3);
+        assert!(!out[2].discontinuity);
+    }
+
+    #[test]
+    fn timed_playout_uses_strict_residence_limits_for_contiguous_data_and_gaps() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let tick = Duration::from_nanos(1);
+        let mut buffer = OrderedPayloadBuffer::with_reorder_delay(8, ms(100));
+        let mut out = Vec::new();
+        buffer.set_playout_buffer(Some(ReceiveBufferState {
+            window: ms(100),
+            scaling: false,
+            next_update: None,
+        }));
+
+        buffer
+            .push_timed_with_metadata_into(payload(0, 0), now, now + ms(900), &mut out)
+            .unwrap();
+        assert_eq!(buffer.next_deadline(), Some(now + ms(110) + tick));
+        buffer.release_expired_with_metadata_into(now + ms(110), &mut out);
+        assert!(out.is_empty());
+        buffer.release_expired_with_metadata_into(now + ms(110) + tick, &mut out);
+        assert_eq!(out.pop().unwrap().payload.sequence, 0);
+
+        let gap_seen = now + ms(120);
+        let arrived = now + ms(170);
+        buffer
+            .push_timed_with_metadata_into(payload(3, 3), gap_seen, now + ms(900), &mut out)
+            .unwrap();
+        buffer
+            .push_timed_with_metadata_into(payload(2, 2), arrived, now + ms(900), &mut out)
+            .unwrap();
+        // The gap can inherit the earlier arrival for reordering, but the
+        // deadline uses the held packet's own time in the queue.
+        assert_eq!(buffer.next_deadline(), Some(arrived + ms(200) + tick));
+        let younger = now + ms(300);
+        buffer
+            .push_timed_with_metadata_into(payload(4, 4), younger, now + ms(400), &mut out)
+            .unwrap();
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(arrived + ms(200), &mut out),
+            0
+        );
+        assert!(out.is_empty());
+        assert!(buffer.stale_discards().is_empty());
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(arrived + ms(200) + tick, &mut out),
+            1
+        );
+        assert!(out.is_empty());
+        assert_eq!(buffer.stale_discards(), &[2, 3]);
+        assert_eq!(buffer.next_deadline(), Some(now + ms(400)));
+
+        buffer.release_expired_with_metadata_into(now + ms(400), &mut out);
+        assert_eq!(out[0].payload.sequence, 4);
+        assert!(!out[0].discontinuity);
+        assert_eq!(buffer.stale_dropped(), 2);
+        assert!(buffer.stale_discards().is_empty());
+    }
+
+    #[test]
+    fn timed_playout_reanchors_after_a_consecutive_stale_run() {
+        let start = Instant::now();
+        let window = Duration::from_millis(100);
+        let expired = window * 2 + Duration::from_nanos(1);
+        let mut buffer = OrderedPayloadBuffer::with_reorder_delay(110, window);
+        buffer.set_playout_buffer(Some(ReceiveBufferState {
+            window,
+            scaling: false,
+            next_update: None,
+        }));
+        let mut out = Vec::new();
+        let wave = |buffer: &mut OrderedPayloadBuffer, at, sequences, out: &mut Vec<_>| {
+            for sequence in sequences {
+                buffer
+                    .push_timed_with_metadata_into(payload(sequence, 0), at, at + window * 4, out)
+                    .unwrap();
+            }
+            buffer.release_expired_with_metadata_into(at + expired, out);
+        };
+        wave(&mut buffer, start, 0..51, &mut out);
+        assert_eq!(buffer.stale_dropped(), 51);
+        assert_eq!(buffer.reanchor_window(), None);
+        buffer
+            .push_with_metadata_into(payload(51, 1), start + expired, &mut out)
+            .unwrap();
+        assert_eq!(out.pop().unwrap().payload.sequence, 51);
+
+        let at = start + expired;
+        wave(&mut buffer, at, 52..152, &mut out);
+        assert_eq!(buffer.reanchor_window(), None);
+        assert_eq!(buffer.stale_dropped(), 151);
+        let at = at + expired;
+        let drain = at + expired;
+        buffer
+            .push_timed_with_metadata_into(payload(152, 0), at, at + window * 4, &mut out)
+            .unwrap();
+        buffer
+            .push_timed_with_metadata_into(payload(153, 0), drain - window, drain, &mut out)
+            .unwrap();
+        buffer.release_expired_with_metadata_into(drain, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(buffer.reanchor_window(), Some(window));
+        assert_eq!(buffer.stale_dropped(), 152);
+        assert_eq!(buffer.pending_len(), 1);
+
+        let mut waiting = buffer.clone();
+        waiting.release_expired_with_metadata_into(drain, &mut out);
+        assert_eq!(out.pop().unwrap().payload.sequence, 153);
+        assert_eq!(waiting.reanchor_window(), Some(window));
+
+        let mut repair = payload(4, 1);
+        repair.recovered = true;
+        buffer
+            .push_with_metadata_into(repair, drain, &mut out)
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(buffer.reanchor_window(), Some(window));
+        for sequence in [5, 6] {
+            buffer
+                .push_with_metadata_into(payload(sequence, 1), drain, &mut out)
+                .unwrap();
+        }
+        assert_eq!(
+            out.iter()
+                .map(|block| block.payload.sequence)
+                .collect::<Vec<_>>(),
+            [5, 6]
+        );
+        assert!(out[0].flow_buffer_start);
+        assert!(!out[0].discontinuity);
+        assert!(!out[1].flow_buffer_start);
+        assert_eq!(buffer.reanchor_window(), None);
+        assert_eq!(buffer.pending_len(), 0);
     }
 
     #[test]
@@ -1890,6 +2744,114 @@ mod tests {
         history.insert(3, [3], now);
         assert!(history.get(1).is_none());
         assert_eq!(history.get(2).unwrap().payload, vec![2]);
+    }
+
+    #[test]
+    fn sender_history_compaction_keeps_recent_packets_across_rollover() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut history = SenderHistory::new(4);
+        history.set_retention(ms(1_000), 64);
+        let first = u32::MAX - 16;
+        for ordinal in 0..32_u32 {
+            history.insert(
+                first.wrapping_add(ordinal),
+                ordinal.to_be_bytes(),
+                start + ms(u64::from(ordinal) * 10),
+            );
+        }
+        assert_eq!(history.capacity(), 32);
+        history.set_retention(ms(50), 64);
+        history.compact(start + ms(310));
+        assert_eq!(history.capacity(), 8);
+        assert_eq!(history.len(), 8);
+        for ordinal in 24..32_u32 {
+            let packet = history.get(first.wrapping_add(ordinal)).unwrap();
+            assert_eq!(packet.payload, ordinal.to_be_bytes());
+        }
+        assert!(history.get(first.wrapping_add(23)).is_none());
+    }
+
+    #[test]
+    fn timed_sender_history_reuses_buffers_without_filling_the_ring() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut history = SenderHistory::new(8);
+        history.set_retention(ms(100), 128);
+        let first = u32::MAX - 250;
+        let mut allocations = 0;
+        for ordinal in 0..=500_u32 {
+            history.insert_with(
+                first.wrapping_add(ordinal),
+                start + ms(u64::from(ordinal)),
+                |buffer| {
+                    if buffer.capacity() < 1_316 {
+                        allocations += 1;
+                    }
+                    buffer.extend_from_slice(&[0x47; 1_312]);
+                    buffer.extend_from_slice(&ordinal.to_be_bytes());
+                },
+            );
+        }
+        assert_eq!(history.capacity(), 128);
+        assert_eq!(history.len(), 113);
+        assert_eq!(allocations, history.len());
+        assert!(history.get(first.wrapping_add(387)).is_none());
+        for ordinal in 388..=500_u32 {
+            let sequence = first.wrapping_add(ordinal);
+            let packet = history.get(sequence).unwrap();
+            assert_eq!(&packet.payload[1_312..], &ordinal.to_be_bytes());
+            assert_eq!(history.stored_rtp_sequence(sequence as u16), Some(sequence));
+        }
+    }
+
+    #[test]
+    fn librist_history_retires_one_at_the_target_and_two_when_far_over() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut history = SenderHistory::new(8);
+        history.set_librist_retention(ms(100), 32);
+        for (sequence, elapsed_ms) in [0, 25, 50, 75, 99].into_iter().enumerate() {
+            history.insert(sequence as u32, [0], start + ms(elapsed_ms));
+        }
+        assert!(history.get(0).is_some());
+        history.insert(5, [5], start + ms(100));
+        assert!(history.get(0).is_none());
+        assert!(history.get(1).is_some());
+
+        // Idle time alone leaves the history intact. The next send
+        // retires only two packets even with more old entries remaining.
+        history.compact(start + ms(300));
+        assert!(history.get(1).is_some());
+        history.insert(6, [6], start + ms(300));
+        assert!(history.get(1).is_none());
+        assert!(history.get(2).is_none());
+        assert!(history.get(3).is_some());
+        assert_eq!(history.get(6).unwrap().payload, [6]);
+    }
+
+    #[test]
+    fn timed_history_bounds_stale_entries_and_preserves_the_packet_floor() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut history = SenderHistory::new(4);
+        history.set_retention(ms(50), 8);
+        for _ in 0..100 {
+            history.insert_with(0, start, |bytes| bytes.push(1));
+        }
+        assert!(history.order.len() <= history.capacity() * 2);
+        assert_eq!(history.len(), 1);
+        for sequence in 1..4 {
+            history.insert(sequence, [1], start);
+        }
+        history.set_retention(Duration::ZERO, 8);
+        history.insert(3, [2], start + ms(300));
+        history.set_retention(ms(50), 8);
+        history.insert(7, [3], start + ms(310));
+        assert_eq!(history.len(), 4);
+        assert!(history.get(0).is_none());
+        assert_eq!(history.get(3).unwrap().payload, [2]);
+        assert_eq!(history.get(7).unwrap().payload, [3]);
     }
 
     #[test]
@@ -1996,6 +2958,62 @@ mod tests {
     }
 
     #[test]
+    fn ordered_playout_spaces_contiguous_packets_and_inserts_an_on_time_repair() {
+        let start = Instant::now();
+        let mut buffer = OrderedPayloadBuffer::with_reorder_delay(8, ms(250));
+        assert!(buffer
+            .push_timed_at(payload(u32::MAX, 1), start, start + ms(60))
+            .unwrap()
+            .is_empty());
+        assert!(buffer
+            .push_timed_at(payload(1, 3), start + ms(2), start + ms(80))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            buffer.interpolated_playout_deadline(0),
+            Some(start + ms(70))
+        );
+        assert!(buffer
+            .push_timed_at(payload(0, 2), start + ms(20), start + ms(70))
+            .unwrap()
+            .is_empty());
+        assert_eq!(buffer.next_deadline(), Some(start + ms(60)));
+        assert!(buffer.release_expired(start + ms(59)).is_empty());
+        assert_eq!(
+            sequences(&buffer.release_expired(start + ms(60))),
+            vec![u32::MAX]
+        );
+        assert_eq!(sequences(&buffer.release_expired(start + ms(70))), vec![0]);
+        assert_eq!(sequences(&buffer.release_expired(start + ms(80))), vec![1]);
+        assert_eq!(buffer.stats().packets_skipped, 0);
+    }
+
+    #[test]
+    fn ordered_playout_skips_a_gap_at_its_successors_source_deadline() {
+        let start = Instant::now();
+        let mut buffer = OrderedPayloadBuffer::with_reorder_delay(2, ms(250));
+        buffer
+            .push_timed_at(payload(0, 1), start, start + ms(10))
+            .unwrap();
+        buffer
+            .push_timed_at(payload(2, 3), start + ms(2), start + ms(30))
+            .unwrap();
+        assert!(buffer
+            .push_timed_at(payload(3, 4), start + ms(3), start + ms(50))
+            .is_err());
+        assert_eq!(sequences(&buffer.release_expired(start + ms(10))), vec![0]);
+        assert_eq!(buffer.next_deadline(), Some(start + ms(30)));
+        assert!(buffer.release_expired(start + ms(29)).is_empty());
+        assert_eq!(sequences(&buffer.release_expired(start + ms(30))), vec![2]);
+        assert!(buffer
+            .push_timed_at(payload(1, 2), start + ms(31), start + ms(20))
+            .unwrap()
+            .is_empty());
+        assert_eq!(buffer.stats().packets_skipped, 1);
+        assert_eq!(buffer.stats().late_dropped, 1);
+    }
+
+    #[test]
     fn ordered_payload_buffer_suppresses_arrival_duplicates() {
         let mut buffer = OrderedPayloadBuffer::new(8);
         assert_eq!(buffer.push(payload(20, 20)).unwrap(), vec![payload(20, 20)]);
@@ -2041,6 +3059,186 @@ mod tests {
 
     fn sequences(payloads: &[ReceivedPayload]) -> Vec<u32> {
         payloads.iter().map(|payload| payload.sequence).collect()
+    }
+
+    fn release_flags(releases: &[OrderedRelease]) -> Vec<(u32, bool, bool)> {
+        releases
+            .iter()
+            .map(|release| {
+                (
+                    release.payload.sequence,
+                    release.discontinuity,
+                    release.flow_buffer_start,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ordered_release_marks_each_timed_gap_once_across_rollover() {
+        let start = Instant::now();
+        let mut buffer = OrderedPayloadBuffer::with_reorder_delay(8, ms(80));
+        let mut out = Vec::new();
+        buffer
+            .push_timed_with_metadata_into(payload(u32::MAX, 1), start, start + ms(60), &mut out)
+            .unwrap();
+        for sequence in [1, 2, 4] {
+            buffer
+                .push_timed_with_metadata_into(
+                    payload(sequence, 2),
+                    start,
+                    start + ms(80),
+                    &mut out,
+                )
+                .unwrap();
+        }
+        assert!(out.is_empty());
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(start + ms(60), &mut out),
+            0
+        );
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(start + ms(80), &mut out),
+            2
+        );
+        assert_eq!(
+            release_flags(&out),
+            vec![
+                (u32::MAX, false, true),
+                (1, true, false),
+                (2, false, false),
+                (4, true, false)
+            ]
+        );
+
+        let mut late_repair = payload(0, 0);
+        late_repair.recovered = true;
+        assert_eq!(
+            buffer.push_with_metadata_into(late_repair, start + ms(81), &mut out),
+            Ok(OrderedPush::Late)
+        );
+        buffer
+            .push_with_metadata_into(payload(5, 0), start + ms(82), &mut out)
+            .unwrap();
+        assert_eq!(release_flags(&out[4..]), vec![(5, false, false)]);
+    }
+
+    #[test]
+    fn ordered_release_keeps_a_repaired_gap_continuous_with_legacy_callers() {
+        let start = Instant::now();
+        let mut buffer = OrderedPayloadBuffer::with_reorder_delay(8, ms(10));
+        assert_eq!(buffer.push_at(payload(10, 0), start).unwrap().len(), 1);
+        assert!(buffer.push_at(payload(12, 0), start).unwrap().is_empty());
+        let mut repair = payload(11, 0);
+        repair.recovered = true;
+        let mut out = Vec::new();
+        buffer
+            .push_with_metadata_into(repair, start + ms(9), &mut out)
+            .unwrap();
+        assert_eq!(
+            release_flags(&out),
+            vec![(11, false, false), (12, false, false)]
+        );
+        assert!(out[0].payload.recovered);
+
+        buffer.reset();
+        buffer
+            .push_with_metadata_into(payload(13, 0), start + ms(9), &mut out)
+            .unwrap();
+        assert_eq!(release_flags(&out[2..]), vec![(13, false, true)]);
+        assert_eq!(buffer.stats().released, 4);
+    }
+
+    #[test]
+    fn ordered_release_distinguishes_large_forward_gap_from_restart() {
+        let start = Instant::now();
+        let mut buffer =
+            OrderedPayloadBuffer::with_deadline(8, ms(10)).with_startup_hold(Duration::ZERO);
+        let mut out = Vec::new();
+        buffer
+            .push_with_metadata_into(payload(0, 0), start, &mut out)
+            .unwrap();
+        buffer
+            .push_with_metadata_into(payload(100_000, 0), start, &mut out)
+            .unwrap();
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(start + ms(10), &mut out),
+            99_999
+        );
+        buffer
+            .push_with_metadata_into(payload(100_002, 0), start + ms(11), &mut out)
+            .unwrap();
+        for sequence in 1..=RESYNC_LATE_RUN + 1 {
+            buffer
+                .push_with_metadata_into(payload(sequence, 0), start + ms(12), &mut out)
+                .unwrap();
+        }
+        assert_eq!(
+            release_flags(&out),
+            vec![
+                (0, false, true),
+                (100_000, true, false),
+                (100_002, true, false),
+                (RESYNC_LATE_RUN, false, true),
+                (RESYNC_LATE_RUN + 1, false, false),
+            ]
+        );
+        assert_eq!(buffer.stats().resyncs, 1);
+    }
+
+    #[test]
+    fn ordered_release_marks_initial_playout_that_skipped_an_inferred_gap() {
+        let start = Instant::now();
+        let mut buffer = OrderedPayloadBuffer::with_deadline(8, ms(10));
+        let mut out = Vec::new();
+        buffer
+            .push_with_metadata_into(payload(2, 0), start, &mut out)
+            .unwrap();
+        buffer
+            .push_with_metadata_into(payload(3, 0), start, &mut out)
+            .unwrap();
+        assert_eq!(buffer.flush_all_with_metadata_into(&mut out), 2);
+        assert_eq!(
+            release_flags(&out),
+            vec![(2, true, true), (3, false, false)]
+        );
+    }
+
+    #[test]
+    fn discarded_packet_leaves_known_cursor_and_restores_unknown_minimum() {
+        let start = Instant::now();
+        let mut buffer = OrderedPayloadBuffer::with_deadline(8, ms(50));
+        assert!(buffer.push_at(payload(102, 0), start).unwrap().is_empty());
+        assert!(buffer.push_at(payload(100, 0), start).unwrap().is_empty());
+        assert!(buffer.discard_held_wire_sequence(100));
+        assert!(!buffer.discard_held_wire_sequence(100));
+        assert!(buffer.in_startup());
+        assert_eq!(buffer.next_sequence(), Some(102));
+        assert!(buffer.discard_held_wire_sequence(102));
+        assert!(!buffer.in_startup());
+        assert_eq!(buffer.next_sequence(), None);
+        assert_eq!(buffer.next_deadline(), None);
+
+        let mut out = Vec::new();
+        buffer
+            .push_with_metadata_into(payload(0, 0), start, &mut out)
+            .unwrap();
+        buffer
+            .push_timed_with_metadata_into(payload(1, 0), start, start + ms(10), &mut out)
+            .unwrap();
+        assert!(buffer.discard_held_wire_sequence(1));
+        assert_eq!(buffer.next_sequence(), Some(1));
+        buffer
+            .push_with_metadata_into(payload(2, 0), start, &mut out)
+            .unwrap();
+        assert_eq!(
+            buffer.release_expired_with_metadata_into(start + ms(50), &mut out),
+            1
+        );
+        assert_eq!(
+            release_flags(&out),
+            vec![(0, false, true), (2, true, false)]
+        );
     }
 
     #[test]

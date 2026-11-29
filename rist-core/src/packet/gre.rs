@@ -17,6 +17,7 @@ pub const GRE_FLAG_KEY: u8 = 1 << 5;
 pub const GRE_FLAG_ROUTING: u8 = 1 << 6;
 pub const GRE_FLAG_CHECKSUM: u8 = 1 << 7;
 pub const KEEPALIVE_CAP1_NULL_PACKET_DELETION: u8 = 1 << 0;
+pub const KEEPALIVE_CAP1_PAIR_SPLIT: u8 = 1 << 1;
 pub const KEEPALIVE_CAP1_SMPTE_2022_7: u8 = 1 << 2;
 pub const KEEPALIVE_CAP1_BONDING: u8 = 1 << 5;
 pub const KEEPALIVE_CAP2_REDUCED_OVERHEAD: u8 = 1 << 5;
@@ -211,6 +212,13 @@ impl<'a> GreKeepalive<'a> {
         self.capabilities2 & KEEPALIVE_CAP2_REDUCED_OVERHEAD != 0
     }
 
+    pub fn with_pair_split(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.capabilities1 |= KEEPALIVE_CAP1_PAIR_SPLIT;
+        }
+        self
+    }
+
     pub fn encode(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.mac);
         out.push(self.capabilities1);
@@ -303,6 +311,10 @@ impl GreKeepalive<'_> {
 }
 
 impl OwnedGreKeepalive {
+    pub fn pair_split_enabled(&self) -> bool {
+        self.capabilities1 & KEEPALIVE_CAP1_PAIR_SPLIT != 0
+    }
+
     pub fn supports_null_packet_deletion(&self) -> bool {
         self.capabilities1 & KEEPALIVE_CAP1_NULL_PACKET_DELETION != 0
     }
@@ -958,16 +970,22 @@ pub fn encode_encrypted_reduced_payload(
     payload: &[u8],
     key: &mut PskKey,
 ) -> Vec<u8> {
-    let use_vsf = gre_version >= 2;
-    let mut encrypted_payload = Vec::with_capacity(8 + payload.len());
-    if use_vsf {
-        VsfHeader::rist_reduced().encode(&mut encrypted_payload);
-    }
-    reduced.encode(&mut encrypted_payload);
-    encrypted_payload.extend_from_slice(payload);
-    let encrypted_payload = key.encrypt(gre_version, sequence, &encrypted_payload);
+    let mut out = Vec::with_capacity(20 + payload.len());
+    encode_encrypted_reduced_into(gre_version, sequence, reduced, payload, key, &mut out);
+    out
+}
 
-    let mut out = Vec::with_capacity(12 + encrypted_payload.len());
+pub(crate) fn encode_encrypted_reduced_into(
+    gre_version: u8,
+    sequence: u32,
+    reduced: ReducedHeader,
+    payload: &[u8],
+    key: &mut PskKey,
+    out: &mut Vec<u8>,
+) {
+    const HEADER_LEN: usize = 12;
+    let use_vsf = gre_version >= 2;
+    out.clear();
     GreHeader {
         protocol_type: if use_vsf {
             GRE_PROTOCOL_TYPE_VSF
@@ -975,19 +993,24 @@ pub fn encode_encrypted_reduced_payload(
             GRE_PROTOCOL_TYPE_REDUCED
         },
         version: gre_version,
-        key: Some(u32::from_be_bytes(key.nonce())),
+        key: Some(0),
         sequence: Some(sequence),
     }
     .encode_with_flags2_extra(
-        &mut out,
+        out,
         if gre_version >= 1 && key.key_size() == AesKeySize::Aes256 {
             1 << 6
         } else {
             0
         },
     );
-    out.extend_from_slice(&encrypted_payload);
-    out
+    if use_vsf {
+        VsfHeader::rist_reduced().encode(out);
+    }
+    reduced.encode(out);
+    out.extend_from_slice(payload);
+    key.encrypt_in_place(gre_version, sequence, &mut out[HEADER_LEN..]);
+    out[4..8].copy_from_slice(&key.nonce());
 }
 
 pub fn encode_oob_payload(gre_version: u8, sequence: u32, payload: &[u8]) -> Vec<u8> {

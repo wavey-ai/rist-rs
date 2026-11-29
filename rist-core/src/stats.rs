@@ -27,9 +27,8 @@ pub struct SenderStats {
     pub duplicate_repairs: u64,
     /// Tail-loss probes sent (also in retransmitted_packets).
     pub tail_probes: u64,
-    /// Repairs (retransmissions, second copies, tail probes) that were due
-    /// but not sent because the socket would block with the send queue
-    /// full. Not in retransmitted_packets, duplicate_repairs or tail_probes.
+    /// Repairs discarded after a full queue or a failed socket write.
+    /// Excluded from the successful repair counters.
     pub repairs_dropped_queue_full: u64,
     /// PSK: unencrypted packets (not EAPOL) dropped because a key is
     /// configured.
@@ -84,6 +83,32 @@ impl SenderStats {
         (100.0 * (1.0 - self.retry_ratio())).clamp(0.0, 100.0)
     }
 
+    /// Adds one path's feedback and repair counters while retaining the
+    /// stream-level media ingress counts.
+    pub fn add_peer_feedback(&mut self, peer: Self) {
+        self.feedback_packets += peer.feedback_packets;
+        self.retransmitted_packets += peer.retransmitted_packets;
+        self.retransmitted_bytes += peer.retransmitted_bytes;
+        self.nack_requests += peer.nack_requests;
+        self.retransmit_refused_not_in_history += peer.retransmit_refused_not_in_history;
+        self.retransmit_refused_too_old += peer.retransmit_refused_too_old;
+        self.retransmit_refused_bitrate += peer.retransmit_refused_bitrate;
+        self.retransmit_refused_spacing += peer.retransmit_refused_spacing;
+        self.retransmit_refused_max_retries += peer.retransmit_refused_max_retries;
+        self.feedback_decode_errors += peer.feedback_decode_errors;
+        self.echo_responses += peer.echo_responses;
+        self.duplicate_repairs += peer.duplicate_repairs;
+        self.tail_probes += peer.tail_probes;
+        self.repairs_dropped_queue_full += peer.repairs_dropped_queue_full;
+        if let Some(rtt) = peer.rtt_micros {
+            self.rtt_micros = Some(self.rtt_micros.map_or(rtt, |current| current.min(rtt)));
+        }
+        self.clear_packets_dropped += peer.clear_packets_dropped;
+        self.decrypt_rejected += peer.decrypt_rejected;
+        self.decrypt_latched += peer.decrypt_latched;
+        self.nonce_latches += peer.nonce_latches;
+    }
+
     pub(crate) fn record_send(&mut self, bytes: usize) {
         self.sent_packets += 1;
         self.sent_bytes += bytes as u64;
@@ -114,6 +139,10 @@ pub struct ReceiverStats {
     pub received_bytes: u64,
     pub duplicate_packets: u64,
     pub recovered_packets: u64,
+    /// Repairs received after exactly three requests for the missing packet.
+    pub recovered_on_third_request: u64,
+    /// Repairs received after four or more requests for the missing packet.
+    pub recovered_after_third_request: u64,
     pub total_missing_packets: u64,
     pub currently_missing_packets: u64,
     pub feedback_packets: u64,
@@ -195,6 +224,8 @@ impl ReceiverStats {
             received_bytes: 0,
             duplicate_packets: 0,
             recovered_packets: 0,
+            recovered_on_third_request: 0,
+            recovered_after_third_request: 0,
             total_missing_packets: 0,
             currently_missing_packets: 0,
             feedback_packets: 0,

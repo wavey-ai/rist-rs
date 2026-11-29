@@ -5,6 +5,7 @@
 //! arithmetic, URL configuration, and recovery state so the C bindings, a Mio
 //! transport, and a Tokio transport can all share the same protocol core.
 
+pub mod advanced;
 pub mod auth;
 pub mod bonding;
 pub mod crypto;
@@ -13,6 +14,7 @@ pub mod error;
 pub mod main_profile;
 pub mod mpegts;
 pub mod packet;
+pub mod pairing;
 pub mod profile;
 pub mod recovery;
 pub mod rtt;
@@ -30,8 +32,8 @@ pub use bonding::{PeerSelection, WeightedPeerSelector};
 pub use crypto::{AesKeySize, DecryptVerdict, PskKey, PskReceiveCounters};
 pub use endpoint::{
     AdvancedUrlConfig, CongestionControlMode, ConnectionConfig, EncryptionConfig, Endpoint,
-    MultiplexMode, PeerConfig, RecoveryConfig, RecoveryMode, RecoveryTuning, TailProbe, TimingMode,
-    VirtualPorts,
+    MultiplexMode, PeerConfig, RecoveryConfig, RecoveryMode, RecoveryTuning, SenderHistoryRtt,
+    TailProbe, TimingMode, VirtualPorts,
 };
 pub use error::Error;
 pub use main_profile::{
@@ -41,6 +43,7 @@ pub use main_profile::{
 };
 pub use mpegts::{expand_null_packets, suppress_null_packets, NullPacketSuppression};
 pub use packet::gre::MainPacket;
+pub use pairing::{MergeMode, PayloadPairMerger, SplitMode};
 pub use profile::Profile;
 pub use recovery::{
     HoleInfo, HoleStatus, MissingTracker, NackRepeat, NackSchedule, OrderedPayloadBuffer,

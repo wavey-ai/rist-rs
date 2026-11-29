@@ -41,6 +41,9 @@ What it does not show yet:
 
 The report, charts, per-case tables and how it was measured are in
 [benchmarks/2026-11-26-librist-parity](benchmarks/2026-11-26-librist-parity/).
+The 28 November comparison adds a paired local Linux run, a CBR spacing
+probe, and pinned interoperability results for the newer worktree.
+[28 November evidence](benchmarks/2026-11-28-librist-parity/)
 
 Pure Rust RIST protocol work plus the existing safe Rust bindings for
 [librist](https://code.videolan.org/rist/librist).
@@ -52,7 +55,7 @@ RIST (Reliable Internet Stream Transport) is a protocol for reliable video strea
 - `rist-sys` - Raw FFI bindings generated via bindgen
 - `rist-core` - Sans-I/O pure Rust protocol engine
 - `rist-mio` - Nonblocking UDP transport for the pure Rust engine
-- `rist-tools` - Operational loss and recovery qualification tools
+- `rist-tools` - UDP/RTP adapters and loss and recovery qualification tools
 - `wavey-rist` (`rist` library name) - Safe wrapper and public API
 - `rist-interop-tests` - Black-box Rust/librist interoperability suite
 
@@ -61,7 +64,7 @@ RIST (Reliable Internet Stream Transport) is a protocol for reliable video strea
 - **Async Tokio support** - Enable with `tokio` feature
 - **Optional stream adapters** - Explicit adapters implement `AsyncRead` and
   `AsyncWrite` when discarding packet boundaries is acceptable
-- **Stats API** - Access connection statistics via `raw_stats()`
+- **Stats API** - Receive structured librist v3 statistics and the original JSON via `subscribe_stats()`
 - **Configuration options** - Builder pattern for receiver/sender options
 
 ## C Parity Checklist
@@ -86,24 +89,79 @@ A red cross means that required work or verification remains.
 - ✅ All caller and listener combinations supported by current librist
   - Main plaintext and SRP roles pass C-to-Rust and Rust-to-C tests.
   - Simple reverse roles pass Rust-to-Rust tests as a Rust extension.
+  - Pinned librist 0.2.20 cannot create a Simple sender listener on macOS. The C-to-C baseline fails with `EADDRINUSE` when it opens the control socket.
 - ✅ IPv4 and IPv6 unicast behavior
   - Simple and Main pass native tests in both caller and listener roles.
   - Main passes current-C interoperability tests in both directions.
   - Simple passes current-C sender to Rust receiver tests.
-  - Current librist 0.2.20 crashes in its Simple IPv6 receiver, including a C-to-C baseline.
-- ❌ ASM and SSM multicast behavior
+  - Librist 0.2.20 Simple IPv6 receivers fail during setup with a bracketed literal. The synchronous and Tokio wrappers reject the affected configuration before peer creation. Pinned C-to-C and Rust-to-C tests pass on macOS and Linux when the C listener uses a hostname that resolves to IPv6. Native Simple accepts numeric IPv6 addresses and keeps link-local RTCP associations scoped to the interface. [Simple IPv6 evidence](benchmarks/2026-11-28-librist-parity/#simple-ipv6-listeners)
+- ✅ IPv4 ASM and SSM multicast, IPv6 ASM, and multicast feedback
+  - Simple and Main interoperate with librist 0.2.20 in both directions for IPv4 ASM and allowed-source SSM delivery on Linux.
+  - Native tests cover named interfaces, IPv4 source filtering, and IPv6 ASM on macOS.
+  - Advanced-configured multicast uses Main framing. Clear and AES-128 delivery passes in both directions on Linux. In the paired Main and Advanced IPv4 group tests, both engines sent unicast NACKs and group repairs. Rust filtered the excluded source in both profiles. The pinned C receiver joined without applying the configured source filter. [Multicast evidence](benchmarks/2026-11-28-librist-parity/)
 - ✅ Socket buffers and truncated-datagram detection
   - Sockets request the current librist 8 MiB target and require its historical safe floor.
   - Small caller buffers use bounded scratch storage and return typed truncation errors.
   - Datagrams above librist's 10,000-byte limit fail before protocol parsing.
-- ❌ Allocation-free weighted multipath transmission
-- ❌ Recovery priority and RTT route selection
-- ❌ RTT muting, failure handling, trickle traffic, and rejoin behavior
+- ✅ Allocation-free caller multipath after warm-up, including zero-weight duplication alongside weighted selection
+  - The Advanced hot-path test enables LZ4 and AES-128 on all three legs.
+- ✅ Recovery priority and RTT route selection for configured and discovered receive bonds
+  - Simple, Main, and Advanced receive bonds can discover paths on multiple local listeners. Main and Advanced send NACKs through a proven sibling when the preferred leg stops making progress and the sibling has time to repair the gap. Advanced Direct retains full-width recovery and a shared source clock.
+- ✅ Simple and Main sender RTT muting, stall detection, sole-carrier protection, trickle traffic, and rejoin
+  - Simple receive bonds also relearn stale RTCP ports without dropping shared media or recovery state.
+- ✅ Native multi-sender listeners use one weight per listener and send to its active receivers
+  - Simple discovers receivers on the paired RTCP port. Main has clear, PSK, and SRP listener coverage. Two librist callers with separate SRP credentials and AES keys receive the expected weighted shares.
+  - Advanced negotiates framing and keys separately for callers and listener children. A pinned librist test covers both roles with distinct AES key sizes.
+  - Main and Advanced native listeners accept application-backed SRP verifiers and poll verifier generations. Pinned Main tests cover encrypted media from a native single or weighted listener and media after reauthentication on a native receiver.
+  - Native SRP refresh retries each pending proof stage every 500 ms with a five-retry limit per stage. The previous media authorization expires after 1.5 seconds. An in-progress fresh proof can complete after that deadline. A pinned Main test recovered a lost proof acknowledgment.
+  - Main authenticated media passes in both directions against librist 0.2.20 with explicit RFC 5054 groups at 1,024 and 2,048 bits. The native client accepts librist's eight-byte challenge padding.
 - ❌ Split, merge, reflector, compression, and CBR behavior
+  - Unbonded native Simple and Main support split and merge. MPEG-TS pairs pass both directions against librist.
+    The ordered receiver reorders the wire packets before merging and preserves librist's
+    sequence metadata for both complete pairs and unmatched halves.
+  - Simple, Main, and Advanced send split halves across weighted paths. Native Advanced regression coverage includes compressed halves and 32-bit rollover. Encrypted, compressed Advanced split and auto-merge pass against librist in both directions.
+  - The Main reflector forwards media and reverse feedback. A pinned librist publisher and subscriber pass with separate SRP credentials and a shared AES-128 media key. A native reconnect test verifies that the new subscriber tuple proves its media key again.
+  - Advanced has LZ4 block compression. Native and librist Main CBR both measured a median intra-burst gap near 3 ms in a controlled loopback test. Broader pacing and transport combinations remain open. [Local benchmark evidence](benchmarks/2026-11-28-librist-parity/)
 - ❌ Complete per-peer configuration and statistics
+  - Main sender bonds expose per-leg recovery and session settings, packet counters, RTT, and mute state. Main receive source tuples can independently configure recovery, session timing, CNAME, and PSK. Receive path statistics distinguish the local and remote endpoint.
+  - Simple receivers apply source-specific CNAME, recovery, and session settings to configured callers, explicit bond legs, and passive sources. Per-peer and per-path flow statistics work in each role. Configured caller flow statistics start fresh when its active wire SSRC changes.
+  - Simple receive bonds can set source overrides for a specific local listener and remote RTP tuple. A source discovered on two listeners keeps each leg's settings, feedback CNAME, and path statistics.
+  - A locally dropped Main or Advanced datagram leaves the admitted original in shared history. Sender legs account successful originals separately from shared admissions. Optional repair copies refund their counters and bandwidth if the socket drops them. [Socket fault evidence](benchmarks/2026-11-28-librist-parity/#default-sender-clock-and-socket-backpressure)
 - ❌ Advanced profile data, control, recovery, encryption, and negotiation
+  - Negotiated Direct media, Main GRE encapsulation, 32-bit sequences, native NACKs and echo, Flow Attributes, LZ4, and AES-CTR PSK are implemented. Clear compressed and PSK media pass bidirectional librist tests.
+  - Single-sender Direct media and repairs reuse the shared RTP history and skip Main encryption. Warm encrypted original and split sends allocate no heap buffers. Encrypted Main fallback remains available when Direct negotiation expires.
+  - Native ordered playout supports source, arrival, and realtime timing. Advanced Direct realtime uses librist Type 8 sender reports, with buffered source timing at startup. Clear Direct sessions also accept the VSF synchronization control for the selected flow. Pinned librist Advanced senders passed the realtime deadline test with clear traffic and AES-128.
+  - Validated Type 8 RTCP binds an Advanced Direct wire SSRC to the logical receive flow. Before Type 8, a fresh bare sender report and SDES plus a matching same-path keepalive can supply a provisional logical ID for the first Direct packet. Recovery uses the wire identity until Type 8 confirms the binding. Ordered receive metadata exposes both identifiers.
+  - A same-flow Main/Direct change on the sole contributing path starts a new receive generation. When both widths are active on separate bond paths, each width has shared recovery across its own legs. A four-leg test covers Main RTP rollover, full-width Direct recovery, and a late Type 8 flow-ID confirmation.
+  - A late Type 8 report can confirm an active Direct flow's logical ID while preserving recovery, timing, and queued output. Blocks still held for ordered or FIFO delivery use the confirmed ID when read.
+  - Advanced accepts recovery-depth exponents 0–16 on 64-bit platforms, with lazy send-history allocation and bounded receiver hole tracking. Bidirectional EAP v4 tests install the negotiated media passphrase.
+  - Native Advanced callers publish their configured EAP-SRP v4 transmit passphrases and wait for acknowledgment on each path. A confirmed leg keeps carrying traffic when another leg retries its publication. Both native/librist directions passed three consecutive authenticated sessions with key rotation and two injected Direct losses per session. [Rejoin evidence](benchmarks/2026-11-28-librist-parity/#authenticated-advanced-rejoin-and-rekey)
+  - Main and Advanced send GRE v2 buffer offers at startup. The receiver validates offers and steps the playout window toward the negotiated target. Repair requests can stay eligible through 110% of the live window. Ordered playout can release an aged contiguous packet beyond the same threshold and discards queued packets older than twice the live window. The first packet behind a gap retains its original deadline under normal queue age. [Interoperability evidence](benchmarks/2026-11-28-librist-parity/)
+  - After 101 consecutive stale drops, ordered playout waits for an eligible original and marks its first release as a buffer start on the same flow. Main loopback matched librist at the threshold and when a late source had to wait a full buffer window. [Loopback evidence](benchmarks/2026-11-28-librist-parity/#stale-queue-restart)
 - ❌ Complete public API and URL-option parity
+  - The librist-backed API exposes peer handles and CNAME, packet metadata, typed per-peer and aggregate JSON statistics, callbacks, out-of-band queues, descriptor I/O, custom transport, and TUN support on Linux and macOS.
+  - A librist-backed receiver can configure its output FIFO size before start, independently of peer creation.
+  - Native single and multipath senders accept an NTP source timestamp per block. Simple and Main also accept explicit 16-bit RTP sequences while maintaining the automatic counter and retransmission history. Advanced retains its managed sequence and split mode requires automatic sequences.
+  - Sender `timing-mode=arrival` stamps original Simple, Main, and Advanced media using the local arrival clock. The setting is per path, and repairs retain the supplied source timestamp. [Wire evidence](benchmarks/2026-11-28-librist-parity/#sender-arrival-timestamps)
+  - Senders accept `timing-mode=rtc` as source timing. With no supplied timestamp, the native sender samples the monotonic clock at admission. Sender reports pair a monotonic RTP timestamp with realtime NTP. [Sender clock evidence](benchmarks/2026-11-28-librist-parity/#default-sender-clock-and-socket-backpressure)
+  - Native `OrderedReceiver::recv_block` exposes the receive path, SSRC, wire and reported sequences, ports, base timestamp, capture time when available, and release flags. Independent streams have separate ordered queues under one pending-packet limit. Direct subflows retain one SSRC sequence and separate source clocks. A merged block preserves the even half's metadata.
+  - Direct ordered reads process a bounded batch of immediately available media while waiting for an ordered block.
+  - Ordered, queued, and background receive blocks expose an owned peer ID. `Receiver::receive_peer_path` finds the peer's current path while its session is retained. Authenticated Main migration preserves the ID across a UDP tuple change.
+  - Advanced receiver URLs accept `virt-dst-port` for Direct packets without a Flow ID. Native receivers derive the implicit source port from the receiver peer ID, support per-listener and per-source destination overrides, and preserve both explicit wire ports when a Flow ID is present.
+  - `OrderedReceiver::with_output_fifo` adds a caller-driven application FIFO. Each flow reserves one ring slot, drops the newest block when full, and reports overflow on queued blocks until the next successful enqueue. `OrderedReceiver::background` drives socket readiness, control, and playout independently of callbacks. Thread-safe callbacks registered with `on_packet_concurrent` run in order on separate flow workers. The background receiver supports blocking FIFO reads, callback-only delivery, and an owned notification descriptor on Unix.
+  - Native and librist-backed FIFO readers can report the remaining backlog in the stream they read. Unix applications using the librist-backed sender or receiver can install an owned custom datagram transport before starting the context.
+  - On Unix, a librist-backed sender or receiver can load SRP verifiers from an application provider on a configured authenticator peer. Pinned tests cover both listener roles, generation-only polling, and reauthentication after the supplied generation changes.
+  - Native unbonded Simple listeners track RTP and recovery independently by source and SSRC. Pinned librist combined the two wire SSRCs in the Simple receive-block probe. [Receive-block evidence](benchmarks/2026-11-28-librist-parity/)
+  - Main and Advanced have receive-flow deadlines and optional timeout notifications. Expiry discards queued output and recovery for the retired flow. A returning flow can start again at sequence zero. Authenticated SRP migration and partial bond retirement preserve live sequence state.
+  - Main accepts a sequence rollback on a retained flow when the RTP clock advances. Ordered output reports a discontinuity, keeps the sender report and flow identity, and resumes recovery without counting the sequence jump as packet loss.
+  - Simple realtime receive learns an independently bound RTCP source when a validated Sender Report matches one observed RTP source by listener, address, SSRC, and clock. Explicit `ReceiverBuilder::simple_source_rtcp` mappings and valid adjacent reports take priority. An inferred association supplies the capture clock and receives recovery feedback until it expires or becomes ambiguous. Mixed timing keeps that association on its own path. The native explicit bond still shares ordering and repairs across those paths.
 - ❌ Measured throughput, latency, memory, and recovery parity
+  - The Linux comparison covers clear Main at roughly 25 and 167 Mbit/s, clear Simple and Advanced at 25 Mbit/s, and 30-second encrypted Main and Advanced runs under loss. The Advanced AES-128 rerun recovered all 768 missing originals across the sequence rollover. A paired Main blackhole test measures failover and reverse NACK routing. Higher rates, longer runs, multicast, and more multipath topologies still need comparative measurements. [Local benchmark evidence](benchmarks/2026-11-28-librist-parity/)
+  - Default sender history uses the configured maximum recovery buffer and twice the larger of the smoothed and last RTT, bounded by the effective configured limits. It uses the maximum RTT before measurement and after samples go stale. Shared senders size history for their current paths and listener settings. Timed history reuses expired packet buffers even when the sequence index has vacant slots. `RecoveryTuning::librist_like()` uses librist's effective configured-minimum RTT. [Retention measurements](benchmarks/2026-11-28-librist-parity/#adaptive-sender-history)
+  - Native sender and receiver builders accept `recovery_tuning`. `RecoveryTuning::librist_like()` selects librist's smoothed repair bandwidth gate, shared 5 ms retry cycles, caller registration offers, and shared Main/Advanced multipath history target. Default native tuning keeps immediate retries, per-path offers, and a repair-only send budget. [Pinned behavior](benchmarks/2026-11-28-librist-parity/#librist-session-buffer-offers)
+  - Compatibility pacing preserves the 5 ms clock through idle periods and checks repeated NACKs at ingress. The Main comparison matched repeat admission and stale history rejection in all three congestion modes. [Retry measurements](benchmarks/2026-11-28-librist-parity/#librist-retry-cadence)
+  - The compatibility preset retries an encoded media datagram up to ten total attempts on `EAGAIN`. An `ENOBUFS` failure or exhausted budget leaves the media available for NACK recovery. `socket_backpressure_stats` exposes retry and drop counts. [Backpressure evidence](benchmarks/2026-11-28-librist-parity/#default-sender-clock-and-socket-backpressure)
+  - In the paired Main source-timing test at 250.04 Mbit/s, 180 ms RTT and 1% loss each way, Rust delivered all 285,000 measured blocks. Pinned librist delivered 284,863 blocks. Application latency p99 was about 541 ms in both runs. [Source-timing measurements](benchmarks/2026-11-28-librist-parity/#default-sender-clock-and-socket-backpressure)
 
 ### Security note: RIST Main PSK has no authentication tag
 
@@ -351,6 +409,69 @@ if let Some(stats) = sender.raw_stats() {
         stats.quality, stats.rtt, stats.retransmitted);
 }
 ```
+
+### UDP and RTP bridge
+
+`rist-udp` uses the native transport. Build it with `native-bridge` and the
+workspace's librist development dependency.
+
+```sh
+cargo run -p rist-tools --features native-bridge --bin rist-udp -- \
+  receive main 'rist://@127.0.0.1:8200?buffer=100' \
+  'rtp://127.0.0.1:7200?stream-id=4500&multiplex-mode=1&rtp-sequence=1&rtp-ptype=98'
+
+cargo run -p rist-tools --features native-bridge --bin rist-udp -- \
+  send main 'rtp://@127.0.0.1:7100?stream-id=4500&multiplex-mode=1&rtp-timestamp=1&rtp-sequence=1' \
+  'rist://127.0.0.1:8200?buffer=100'
+
+cargo run -p rist-tools --features native-bridge --bin rist-udp -- \
+  send main 'udp://@127.0.0.1:7100?stream-id=4500&multiplex-mode=1' \
+  'udp://@127.0.0.1:7102?stream-id=4600&multiplex-mode=1' \
+  'rist://@127.0.0.1:8200?buffer=100'
+```
+
+Use `udp://` for payload-only datagrams. On RTP input, `rtp-timestamp=1`
+uses the incoming 90 kHz timestamp, and `rtp-sequence=1` carries the
+incoming sequence through Simple or Main. Each RTP output has its own
+sequence counter unless `rtp-sequence=1` selects the delivered RIST sequence.
+Output payload type defaults to 33. Multiple output URLs can select Main
+or Advanced streams by virtual destination port (`multiplex-mode=0`) or
+virtual source port (`multiplex-mode=1`). Output `cbr-output` settings apply
+to the shared receiver. Multicast sockets use `miface`, with IPv4 `source`
+filtering on input and `ttl` on output.
+
+Pass several input URLs in order before the RIST destinations. Give each
+input a distinct `stream-id`. The input that opens each RIST context
+requires an even ID. Put comma-separated RIST URLs in the
+last argument to send each flow to several peers. Peer options apply to
+their own URLs, including `weight`, `cname`, encryption and caller
+`local-port`.
+Peers with `weight=0` each receive a copy. When every peer is a caller,
+each UDP input opens a separate RIST flow. If the list includes a
+listener, mode 1 or mode 2 inputs share a flow across all peers.
+
+In Main or Advanced mode 1, each block and its retransmissions carry the
+input's virtual source port. When its stream ID is nonzero, the first
+input supplies the shared destination port. Advanced Direct encodes
+source ports in the 12-bit inner Flow ID field. Simple combines the
+inputs without virtual ports. When inputs share a sequence space, leave
+`rtp-sequence` off unless the input RTP sources already coordinate their
+sequence numbers.
+
+For `receive`, pass a comma-separated list of unicast RIST URLs to bond
+several paths into one receiver. Include `@` where the path should listen.
+Each caller uses its own socket and can set `local-port` and `miface`.
+Settings such as `recovery-priority`, `session-timeout`, and `buffer`
+are configured per path. Main and Advanced also support separate PSK and
+SRP credentials per path. Advanced paths can specify `virt-dst-port`
+for packets without a Flow ID. Packets from the same flow share
+duplicate detection and recovery. Source and arrival timing can differ
+by path. Main and Advanced bonds with mixed realtime paths use the clock
+policy of the first path to admit the flow through RTCP. An admitted realtime
+path supplies the sender report. Advanced Direct uses a validated Type 8
+report for its capture clock. Simple keeps the clock association on each
+receive path. Merge mode and Advanced recovery depth apply to the whole
+receiver.
 
 ## Examples
 

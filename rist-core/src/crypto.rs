@@ -6,6 +6,7 @@ use sha2::Sha256;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub const PBKDF2_HMAC_SHA256_ITERATIONS: u32 = 1024;
@@ -449,6 +450,31 @@ impl PskKey {
         self.key_size
     }
 
+    pub(crate) fn passphrase(&self) -> &[u8] {
+        &self.password
+    }
+
+    pub(crate) fn renewed_srp_key(
+        old: Option<&Self>,
+        passphrase: &[u8],
+        transmit: bool,
+    ) -> Result<Option<Self>> {
+        if old.is_some_and(|old| bool::from(old.password.as_slice().ct_eq(passphrase))) {
+            return Ok(None);
+        }
+        let bits = old.map_or(256, |old| old.key_size.bits());
+        let mut key = if transmit {
+            let rotation = old.map_or(DEFAULT_KEY_ROTATION_PACKETS, |old| old.key_rotation);
+            Self::with_key_rotation(bits, rotation, passphrase)?
+        } else {
+            Self::receiver(bits, passphrase)?
+        };
+        if let Some(old) = old {
+            key.shared_rekeys = old.shared_rekeys.clone();
+        }
+        Ok(Some(key))
+    }
+
     pub fn nonce(&self) -> [u8; 4] {
         self.nonce
     }
@@ -458,10 +484,14 @@ impl PskKey {
     /// peer with the right passphrase (or, by the chance a wrong key passes
     /// the checks, a forger's for one nonce).
     fn current_nonce_proven(&self) -> bool {
+        self.receive_nonce_proven(self.nonce)
+    }
+
+    pub(crate) fn receive_nonce_proven(&self, nonce: [u8; 4]) -> bool {
         self.nonce_health
             .iter()
             .flatten()
-            .any(|health| health.nonce == self.nonce && health.proven && !health.latched)
+            .any(|health| health.nonce == nonce && health.proven && !health.latched)
     }
 
     /// Whether a nonce this copy still tracks carried a packet with a
@@ -487,7 +517,7 @@ impl PskKey {
 
     /// Makes `nonce` the receive nonce, deriving its AES key. Every change
     /// counts against this copy's [`MAX_RECEIVE_REKEYS_PER_SECOND`]; while
-    /// the current nonce is not proven (see [`Self::current_nonce_proven`])
+    /// the current nonce is not proven by a validated packet
     /// it also takes a slot of the receive-wide
     /// [`MAX_SHARED_RECEIVE_REKEYS_PER_SECOND`].
     pub fn set_nonce(&mut self, nonce: [u8; 4]) -> Result<()> {
@@ -542,7 +572,9 @@ impl PskKey {
     }
 
     pub fn encrypt(&mut self, gre_version: u8, sequence: u32, input: &[u8]) -> Vec<u8> {
-        self.crypt(gre_version, sequence, input)
+        let mut out = input.to_vec();
+        self.encrypt_in_place(gre_version, sequence, &mut out);
+        out
     }
 
     pub fn decrypt(
@@ -588,7 +620,7 @@ impl PskKey {
         }
     }
 
-    fn crypt(&mut self, gre_version: u8, sequence: u32, input: &[u8]) -> Vec<u8> {
+    pub fn encrypt_in_place(&mut self, gre_version: u8, sequence: u32, bytes: &mut [u8]) {
         if self.used_times >= self.packets_per_nonce() {
             self.advance_nonce();
             self.aes_key = AesKeySlot::default();
@@ -596,15 +628,14 @@ impl PskKey {
         }
 
         let key_size = self.key_size;
-        let out = crypt_with_key(
+        crypt_in_place(
             key_size,
             self.current_aes_key(),
             gre_version,
             sequence,
-            input,
+            bytes,
         );
         self.used_times += 1;
-        out
     }
 
     fn advance_nonce(&mut self) {
@@ -647,22 +678,32 @@ fn crypt_with_key(
     input: &[u8],
 ) -> Vec<u8> {
     let mut out = input.to_vec();
+    crypt_in_place(key_size, aes_key, gre_version, sequence, &mut out);
+    out
+}
+
+fn crypt_in_place(
+    key_size: AesKeySize,
+    aes_key: &[u8],
+    gre_version: u8,
+    sequence: u32,
+    out: &mut [u8],
+) {
     let iv = iv_for_sequence(gre_version, sequence);
     match key_size {
         AesKeySize::Aes128 => {
             let mut cipher = Aes128Ctr::new(aes_key.into(), &iv.into());
-            cipher.apply_keystream(&mut out);
+            cipher.apply_keystream(out);
         }
         AesKeySize::Aes192 => {
             let mut cipher = Aes192Ctr::new(aes_key.into(), &iv.into());
-            cipher.apply_keystream(&mut out);
+            cipher.apply_keystream(out);
         }
         AesKeySize::Aes256 => {
             let mut cipher = Aes256Ctr::new(aes_key.into(), &iv.into());
-            cipher.apply_keystream(&mut out);
+            cipher.apply_keystream(out);
         }
     }
-    out
 }
 
 fn fallback_distinct_nonce(base: [u8; 4]) -> [u8; 4] {
@@ -951,7 +992,8 @@ mod tests {
     /// derivations, than the budget allows.
     #[test]
     fn copies_of_a_receive_key_share_one_budget_of_nonce_changes() {
-        let template = PskKey::receiver(128, b"secret").unwrap();
+        let mut template = PskKey::receiver(128, b"secret").unwrap();
+        freeze_windows(&mut template);
         let per_key = u32::from(MAX_RECEIVE_REKEYS_PER_SECOND);
         let sessions = MAX_SHARED_RECEIVE_REKEYS_PER_SECOND / per_key + 2;
         let mut accepted = 0;

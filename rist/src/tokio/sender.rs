@@ -60,9 +60,7 @@ impl SenderWorker {
     ) -> Result<Self> {
         // Prepare every fallible URL allocation before registering callbacks.
         let mut peer_config = crate::ffi::ParsedPeerConfig::parse(url)?;
-        peer_config.configure(|config| {
-            options.apply_to_peer_config(config);
-        });
+        peer_config.configure(|config| options.apply_to_peer_config(config))?;
 
         let mut ctx = ptr::null_mut();
         let ret =

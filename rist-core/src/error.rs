@@ -11,6 +11,33 @@ pub enum Error {
     #[error("unsupported RTP payload type {0}")]
     UnsupportedRtpPayloadType(u8),
 
+    #[error("Advanced datagram is {len} bytes, maximum {maximum}")]
+    AdvancedDatagramTooLarge { len: usize, maximum: usize },
+
+    #[error("unsupported Advanced encapsulation type {0}")]
+    UnsupportedAdvancedEncapsulation(u8),
+
+    #[error("unsupported Advanced PSK mode {0}")]
+    UnsupportedAdvancedPsk(u8),
+
+    #[error("unsupported Advanced compression mode {0}")]
+    UnsupportedAdvancedCompression(u8),
+
+    #[error("Advanced recovery depth {requested} exceeds the native maximum of {maximum}")]
+    UnsupportedAdvancedRecoveryDepth { requested: u8, maximum: u8 },
+
+    #[error("invalid or oversized Advanced LZ4 block")]
+    InvalidAdvancedLz4Block,
+
+    #[error("fragmented Advanced datagrams require reassembly")]
+    UnsupportedAdvancedFragment,
+
+    #[error("invalid Advanced RTP padding")]
+    InvalidAdvancedRtpPadding,
+
+    #[error("invalid Advanced control packet")]
+    InvalidAdvancedControl,
+
     #[error("invalid RTCP length: header advertises {advertised} bytes, got {actual}")]
     InvalidRtcpLength { advertised: usize, actual: usize },
 
@@ -100,6 +127,9 @@ pub enum Error {
 
     #[error("unsupported SRP hash version {0}")]
     UnsupportedSrpHashVersion(u8),
+
+    #[error("credentials are managed by the application SRP verifier provider")]
+    ExternalSrpVerifierProvider,
 
     #[error("unsupported VSF subtype 0x{0:04x}")]
     UnsupportedVsfSubtype(u16),

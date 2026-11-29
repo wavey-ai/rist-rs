@@ -1,5 +1,6 @@
+use crate::bonding::RttMuteConfig;
 use crate::main_profile::{DEFAULT_VIRT_DST_PORT, DEFAULT_VIRT_SRC_PORT};
-use crate::{Error, Profile, Result};
+use crate::{Error, MergeMode, Profile, Result, SplitMode};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -57,6 +58,23 @@ pub enum TailProbe {
     Auto,
     /// After every burst.
     On,
+}
+
+/// Which RTT contributes to the sender's time-based packet history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SenderHistoryRtt {
+    /// Use the larger of the smoothed and last RTT sample, bounded by the
+    /// configured RTT range. Use the configured maximum before measuring
+    /// RTT and when the samples have gone stale.
+    #[default]
+    Adaptive,
+    /// Use twice the configured minimum RTT beyond the maximum recovery
+    /// buffer, as librist 0.2.20 does. Retire oldest packets as originals
+    /// arrive and the history reaches that age.
+    ConfiguredMinimum,
+    /// Use twice the configured maximum RTT beyond the maximum recovery
+    /// buffer throughout the session.
+    ConfiguredMaximum,
 }
 
 /// Recovery behaviour beyond what [`RecoveryConfig`] (the librist URL
@@ -121,12 +139,23 @@ pub struct RecoveryTuning {
     pub tail_probe_max_per_mille: u32,
     /// [`TailProbe::Auto`]: how long after the last NACK probes stay on.
     pub tail_probe_loss_window: Duration,
-    /// Sender: keep packets for at least `L + 2 x rtt_max` by growing the
-    /// history (up to `max_history_packets`, itself capped at
-    /// [`crate::recovery::MAX_ADDRESSABLE_HISTORY`], the 16-bit NACK
-    /// horizon) instead of evicting by count.
+    /// Sender: size the packet history by the recovery buffer and
+    /// [`Self::sender_history_rtt`], subject to `max_history_packets`.
     pub history_by_time: bool,
+    pub sender_history_rtt: SenderHistoryRtt,
     pub max_history_packets: usize,
+    /// Share one buffer-offer target across Main and Advanced sender paths,
+    /// with librist 0.2.20 registration order and GRE v2 renegotiation.
+    /// With configured-minimum history, use that same target for retirement.
+    pub librist_session_buffer_offers: bool,
+    /// Use librist's smoothed data-plus-repair rate to limit sender retries.
+    /// Librist 0.2.20 does not enforce the receiver return-bandwidth option.
+    pub librist_bandwidth: bool,
+    /// Drain sender retry requests in librist's shared 5 ms protocol cycles.
+    pub librist_retry_pacing: bool,
+    /// Use librist's bounded immediate retries of a fully encoded datagram
+    /// on socket backpressure. Exhausted writes are left for protocol recovery.
+    pub librist_socket_retries: bool,
 }
 
 impl Default for RecoveryTuning {
@@ -146,13 +175,19 @@ impl Default for RecoveryTuning {
             tail_probe_max_per_mille: 20,
             tail_probe_loss_window: Duration::from_secs(10),
             history_by_time: true,
+            sender_history_rtt: SenderHistoryRtt::Adaptive,
             max_history_packets: crate::recovery::MAX_ADDRESSABLE_HISTORY,
+            librist_session_buffer_offers: false,
+            librist_bandwidth: false,
+            librist_retry_pacing: false,
+            librist_socket_retries: false,
         }
     }
 }
 
 impl RecoveryTuning {
-    /// RTT measurement and history by time stay on; the extras (adaptive
+    /// RTT measurement and librist's configured-minimum history stay on.
+    /// The extras (adaptive
     /// first NACK, re-NACK drain, NACK copies, duplicate repairs, copies of
     /// the first packet, startup recovery, tail probes) are off.
     pub fn librist_like() -> Self {
@@ -163,6 +198,11 @@ impl RecoveryTuning {
             duplicate_late_repairs: false,
             first_packet_late_copy: Duration::ZERO,
             startup_recovery: false,
+            sender_history_rtt: SenderHistoryRtt::ConfiguredMinimum,
+            librist_session_buffer_offers: true,
+            librist_bandwidth: true,
+            librist_retry_pacing: true,
+            librist_socket_retries: true,
             tail_probe: TailProbe::Off,
             ..Self::default()
         }
@@ -258,7 +298,13 @@ impl Default for ConnectionConfig {
 pub struct AdvancedUrlConfig {
     pub profile: Option<Profile>,
     pub weight: u32,
+    pub recovery_priority: u32,
+    pub recovery_depth: Option<u8>,
+    pub reflector: bool,
+    pub rtt_mute: RttMuteConfig,
     pub compression: Option<i32>,
+    pub split_mode: SplitMode,
+    pub merge_mode: MergeMode,
     pub stream_id: Option<u16>,
     pub rtp_timestamp: Option<i32>,
     pub rtp_sequence: Option<i32>,
@@ -377,7 +423,25 @@ impl PeerConfig {
                 "source" => multicast_source = Some(parse_ipv4(key, value)?),
                 "local-port" => local_port = Some(parse_nonzero_u16(key, value)?),
                 "weight" => advanced.weight = parse_u32(key, value)?,
+                "recovery-priority" => advanced.recovery_priority = parse_u32(key, value)?,
+                "recovery-depth" => {
+                    let depth = parse_u8(key, value)?;
+                    if depth > 16 {
+                        return Err(Error::InvalidQueryValue {
+                            key: key.to_string(),
+                            value: value.to_string(),
+                        });
+                    }
+                    advanced.recovery_depth = Some(depth);
+                }
+                "reflector" => advanced.reflector = parse_zero_or_one(key, value)?,
+                "rtt-drop" => advanced.rtt_mute.drop = parse_millis(key, value)?,
+                "rtt-restore" => advanced.rtt_mute.restore = parse_millis(key, value)?,
+                "rtt-drop-settle" => advanced.rtt_mute.settle = parse_millis(key, value)?,
+                "rtt-drop-trickle" => advanced.rtt_mute.trickle = parse_u32(key, value)?,
                 "compression" => advanced.compression = Some(parse_i32(key, value)?),
+                "split" => advanced.split_mode = parse_split_mode(value)?,
+                "merge" => advanced.merge_mode = parse_merge_mode(value)?,
                 "session-timeout" => connection.session_timeout = parse_millis(key, value)?,
                 "keepalive-interval" => connection.keepalive_interval = parse_millis(key, value)?,
                 "congestion-control" => congestion_control = parse_congestion_control(value)?,
@@ -675,6 +739,30 @@ fn parse_multiplex_mode(value: &str) -> Result<MultiplexMode> {
         "2" | "ipv4" => Ok(MultiplexMode::Ipv4),
         _ => Err(Error::InvalidQueryValue {
             key: "multiplex-mode".to_string(),
+            value: value.to_string(),
+        }),
+    }
+}
+
+fn parse_split_mode(value: &str) -> Result<SplitMode> {
+    match value {
+        "off" => Ok(SplitMode::Off),
+        "auto" | "ts" => Ok(SplitMode::Auto),
+        "half" => Ok(SplitMode::Half),
+        _ => Err(Error::InvalidQueryValue {
+            key: "split".to_string(),
+            value: value.to_string(),
+        }),
+    }
+}
+
+fn parse_merge_mode(value: &str) -> Result<MergeMode> {
+    match value {
+        "off" => Ok(MergeMode::Off),
+        "pairs" => Ok(MergeMode::Pairs),
+        "auto" => Ok(MergeMode::Auto),
+        _ => Err(Error::InvalidQueryValue {
+            key: "merge".to_string(),
             value: value.to_string(),
         }),
     }

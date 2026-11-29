@@ -2,6 +2,47 @@
 
 use std::time::Duration;
 
+/// Settings for a UDP input or output URL used by librist tools.
+pub use rist_sys::rist_udp_config as UdpConfiguration;
+
+/// Parse a UDP input or output URL using the linked librist parser.
+pub fn parse_udp_url(url: &str) -> crate::Result<UdpConfiguration> {
+    let input = std::ffi::CString::new(url)?;
+    let mut configuration = std::ptr::null_mut();
+    let code = unsafe { rist_sys::rist_parse_udp_address2(input.as_ptr(), &mut configuration) };
+    let result = if code == 0 && !configuration.is_null() {
+        Ok(unsafe { *configuration })
+    } else {
+        Err(crate::Error::UrlParse(
+            url.split('?').next().unwrap_or_default().into(),
+        ))
+    };
+    unsafe { rist_sys::rist_udp_config_free2(&mut configuration) };
+    result
+}
+
+fn milliseconds(duration: Duration) -> crate::Result<u32> {
+    duration
+        .as_millis()
+        .try_into()
+        .map_err(|_| crate::Error::TimeoutOverflow)
+}
+
+pub(crate) fn set_receiver_output_fifo_size(
+    ctx: *mut rist_sys::rist_ctx,
+    size: u32,
+) -> crate::Result<()> {
+    if size > 65_536 || !size.is_power_of_two() {
+        return Err(crate::Error::Configuration(
+            "receiver FIFO size must be a power of two between 1 and 65536".to_owned(),
+        ));
+    }
+    crate::ffi::check(
+        unsafe { rist_sys::rist_receiver_set_output_fifo_size(ctx, size) },
+        "set receiver output FIFO size",
+    )
+}
+
 /// Recovery mode for packet loss recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RecoveryMode {
@@ -27,19 +68,19 @@ impl RecoveryMode {
 pub struct ReceiverOptions {
     /// Recovery mode for packet loss.
     pub recovery_mode: Option<RecoveryMode>,
-    /// Maximum bitrate for recovery (bps).
+    /// Maximum bitrate for recovery (kbps).
     pub recovery_maxbitrate: Option<u32>,
     /// Minimum recovery buffer length.
     pub recovery_length_min: Option<Duration>,
     /// Maximum recovery buffer length.
     pub recovery_length_max: Option<Duration>,
-    /// Reorder buffer size (packets).
+    /// Reorder delay (milliseconds).
     pub recovery_reorder_buffer: Option<u32>,
     /// Minimum RTT for recovery.
     pub recovery_rtt_min: Option<Duration>,
     /// Maximum RTT for recovery.
     pub recovery_rtt_max: Option<Duration>,
-    /// Output FIFO size (packets). 0 to disable.
+    /// Output FIFO size (a nonzero power of two, in packets).
     pub fifo_size: Option<u32>,
 }
 
@@ -55,7 +96,7 @@ impl ReceiverOptions {
         self
     }
 
-    /// Set maximum recovery bitrate in bps.
+    /// Set maximum recovery bitrate in kbps.
     pub fn recovery_maxbitrate(mut self, bitrate: u32) -> Self {
         self.recovery_maxbitrate = Some(bitrate);
         self
@@ -79,27 +120,18 @@ impl ReceiverOptions {
         self
     }
 
+    #[cfg(feature = "tokio")]
     pub(crate) fn apply_to_receiver_ctx(&self, ctx: *mut rist_sys::rist_ctx) -> crate::Result<()> {
         if let Some(size) = self.fifo_size {
-            if size != 0 && !size.is_power_of_two() {
-                return Err(crate::Error::Configuration(
-                    "receiver fifo_size must be 0 or a power of 2".to_string(),
-                ));
-            }
-
-            let ret = unsafe { rist_sys::rist_receiver_set_output_fifo_size(ctx, size) };
-            if ret != 0 {
-                return Err(crate::Error::Configuration(
-                    "failed to set receiver output fifo size".to_string(),
-                ));
-            }
+            set_receiver_output_fifo_size(ctx, size)?;
         }
-
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn apply_to_peer_config(&self, config: &mut rist_sys::rist_peer_config) {
+    pub(crate) fn apply_to_peer_config(
+        &self,
+        config: &mut rist_sys::rist_peer_config,
+    ) -> crate::Result<()> {
         if let Some(mode) = self.recovery_mode {
             config.recovery_mode = mode.to_raw();
         }
@@ -107,20 +139,21 @@ impl ReceiverOptions {
             config.recovery_maxbitrate = bitrate;
         }
         if let Some(duration) = self.recovery_length_min {
-            config.recovery_length_min = duration.as_millis() as u32;
+            config.recovery_length_min = milliseconds(duration)?;
         }
         if let Some(duration) = self.recovery_length_max {
-            config.recovery_length_max = duration.as_millis() as u32;
+            config.recovery_length_max = milliseconds(duration)?;
         }
         if let Some(buffer) = self.recovery_reorder_buffer {
             config.recovery_reorder_buffer = buffer;
         }
         if let Some(duration) = self.recovery_rtt_min {
-            config.recovery_rtt_min = duration.as_millis() as u32;
+            config.recovery_rtt_min = milliseconds(duration)?;
         }
         if let Some(duration) = self.recovery_rtt_max {
-            config.recovery_rtt_max = duration.as_millis() as u32;
+            config.recovery_rtt_max = milliseconds(duration)?;
         }
+        Ok(())
     }
 }
 
@@ -129,7 +162,7 @@ impl ReceiverOptions {
 pub struct SenderOptions {
     /// Recovery mode for packet loss.
     pub recovery_mode: Option<RecoveryMode>,
-    /// Maximum bitrate for recovery (bps).
+    /// Maximum bitrate for recovery (kbps).
     pub recovery_maxbitrate: Option<u32>,
     /// Minimum recovery buffer length.
     pub recovery_length_min: Option<Duration>,
@@ -149,7 +182,7 @@ impl SenderOptions {
         self
     }
 
-    /// Set maximum recovery bitrate in bps.
+    /// Set maximum recovery bitrate in kbps.
     pub fn recovery_maxbitrate(mut self, bitrate: u32) -> Self {
         self.recovery_maxbitrate = Some(bitrate);
         self
@@ -167,8 +200,10 @@ impl SenderOptions {
         self
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn apply_to_peer_config(&self, config: &mut rist_sys::rist_peer_config) {
+    pub(crate) fn apply_to_peer_config(
+        &self,
+        config: &mut rist_sys::rist_peer_config,
+    ) -> crate::Result<()> {
         if let Some(mode) = self.recovery_mode {
             config.recovery_mode = mode.to_raw();
         }
@@ -176,10 +211,11 @@ impl SenderOptions {
             config.recovery_maxbitrate = bitrate;
         }
         if let Some(duration) = self.recovery_length_min {
-            config.recovery_length_min = duration.as_millis() as u32;
+            config.recovery_length_min = milliseconds(duration)?;
         }
         if let Some(duration) = self.recovery_length_max {
-            config.recovery_length_max = duration.as_millis() as u32;
+            config.recovery_length_max = milliseconds(duration)?;
         }
+        Ok(())
     }
 }

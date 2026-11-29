@@ -6,12 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Operational qualification tools for rist-rs"
+description = "UDP/RTP adapters and operational qualification tools for rist-rs"
+
+[features]
+native-bridge = ["dep:rist", "dep:rist-mio", "dep:mio"]
 
 [dependencies]
 rist-core = { version = "0.1.0", path = "../rist-core" }
+rist = { package = "wavey-rist", path = "../rist", features = ["pure-rust"], optional = true }
+rist-mio = { version = "0.1.0", path = "../rist-mio", optional = true }
+mio = { version = "1", features = ["net", "os-poll"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[[bin]]
+name = "rist-udp"
+required-features = ["native-bridge"]
 
 [dev-dependencies]
 rist-mio = { version = "0.1.0", path = "../rist-mio" }

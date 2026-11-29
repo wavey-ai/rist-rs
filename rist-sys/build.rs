@@ -13,6 +13,9 @@ fn main() {
         .header("wrapper.h")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .allowlist_function("rist_.*")
+        .allowlist_function("librist_(api_)?version")
+        .allowlist_function("udpsocket_.*")
+        .allowlist_function("evsocket_.*")
         .allowlist_type("rist_.*")
         .allowlist_var("RIST_.*")
         // Doxygen's `@param[out]` syntax is emitted as a broken intra-doc

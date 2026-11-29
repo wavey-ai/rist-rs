@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+
     #[error("failed to create context")]
     ContextCreation,
 
@@ -40,4 +43,10 @@ pub enum Error {
 
     #[error("async task join error: {0}")]
     JoinError(String),
+
+    #[error("peer handle does not identify a configured peer in this context")]
+    UnknownPeer,
+
+    #[error("librist could not {operation}: {code}")]
+    Librist { operation: &'static str, code: i32 },
 }

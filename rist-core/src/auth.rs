@@ -9,8 +9,10 @@ use num_traits::Zero;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
@@ -31,6 +33,14 @@ pub const EAP_TYPE_SRP_SHA1: u8 = 19;
 pub const SRP_SHA256_DIGEST_LENGTH: usize = 32;
 pub const SRP_DEFAULT_SALT_LEN: usize = 32;
 const MAX_SRP_OPERATIONS_PER_SESSION: u8 = 8;
+// librist 0.2.20 repeats START every 500 ms while its handshake is silent.
+// Allow progress to finish across those retries while leaving a retry to
+// restart an unanswered exchange before the caller exhausts its budget.
+const SRP_START_IDLE_LIMIT: Duration = Duration::from_secs(2);
+const SRP_GENERATION_INTERVAL: Duration = Duration::from_secs(60);
+const SRP_REAUTH_RETRY: Duration = Duration::from_millis(500);
+const SRP_REAUTH_MAX_RETRIES: u8 = 5;
+const SRP_REAUTH_WINDOW: Duration = Duration::from_millis(1500);
 const MIN_SRP_MODULUS_BYTES: usize = 128;
 const MAX_SRP_MODULUS_BYTES: usize = 1024;
 const MAX_SRP_SALT_BYTES: usize = 64;
@@ -371,8 +381,16 @@ impl EapSrpChallenge {
         let group = if generator.is_empty() {
             None
         } else {
-            let modulus = input[offset..].to_vec();
-            Some(SrpGroup::from_bytes(&modulus, &generator)?)
+            let modulus = &input[offset..];
+            // librist 0.2.20 includes eight zero bytes in the length of
+            // explicit challenges. Its unparenthesized header-size macro
+            // adds the EAP header where it should subtract it. Normalize
+            // only that suffix on an odd modulus before group validation.
+            let modulus = modulus
+                .strip_suffix(&[0; 8])
+                .filter(|modulus| modulus.last().is_some_and(|byte| byte & 1 != 0))
+                .unwrap_or(modulus);
+            Some(SrpGroup::from_bytes(modulus, &generator)?)
         };
         Ok(Self {
             server_name,
@@ -505,6 +523,27 @@ impl SrpPassphrase {
         *last_nonce = Some(counter);
         Ok(Self::Passphrase(plaintext))
     }
+}
+
+fn encode_v4_media_passphrase(
+    passphrase: &[u8],
+    identifier: u8,
+    session_key: &[u8],
+    client_to_server: bool,
+    counter: u64,
+) -> Result<EapSrpMessage> {
+    let mut passphrase = SrpPassphrase::Passphrase(passphrase.to_vec());
+    let response =
+        passphrase.encode_response_v4(identifier, session_key, client_to_server, counter);
+    if let SrpPassphrase::Passphrase(bytes) = &mut passphrase {
+        bytes.zeroize();
+    }
+    response
+}
+
+fn eap_v4_passphrase_request(version: u8, identifier: u8) -> Result<EapolFrame> {
+    let request = EapSrpMessage::new(EapSrpSubtype::PassphraseRequestResponse, Vec::new());
+    EapolFrame::eap(version, &request.into_eap_request(identifier))
 }
 
 fn eap_v4_direction_key(
@@ -831,6 +870,39 @@ impl SrpCredentialStore {
     }
 }
 
+/// Application-backed credentials for a native SRP authenticator.
+/// A provider is shared by the listener's independently authenticated peers.
+pub trait SrpVerifierProvider: Send + Sync + 'static {
+    /// Return the selected verifier, or refuse authentication with `None`.
+    fn lookup(&self, username: &str, maximum: SrpHashVersion) -> Option<SrpUserRecord>;
+
+    /// Return the generation of the current verifier. A changed value or
+    /// `None` requests a fresh proof. Providers can override this method to
+    /// check a generation without loading the verifier itself.
+    /// The authenticator uses zero for an uncached generation query.
+    fn current_generation(
+        &self,
+        username: &str,
+        maximum: SrpHashVersion,
+        _cached_generation: u64,
+    ) -> Option<u64> {
+        self.lookup(username, maximum)
+            .filter(|record| record.username == username && record.hash_version <= maximum)
+            .map(|record| record.generation)
+    }
+}
+
+#[derive(Clone)]
+struct VerifierProvider(Arc<dyn SrpVerifierProvider>);
+
+impl PartialEq for VerifierProvider {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for VerifierProvider {}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct PassphraseRollover {
     current: Vec<u8>,
@@ -921,8 +993,13 @@ pub struct EapSrpClientSession {
     srp_compat_legacy: bool,
     expensive_operations: u8,
     last_request: Option<(EapPacket, EapolFrame)>,
+    last_passphrase_response: Option<(EapPacket, EapolFrame)>,
+    passphrase_request: Option<u8>,
+    passphrase_response_identifier: Option<u8>,
+    tx_passphrase_publication: Option<(u8, EapolFrame)>,
     peer_eap_version: u8,
     tx_nonce_counter: u64,
+    rx_last_nonce: Option<u64>,
 }
 
 impl EapSrpClientSession {
@@ -939,8 +1016,13 @@ impl EapSrpClientSession {
             srp_compat_legacy: false,
             expensive_operations: 0,
             last_request: None,
+            last_passphrase_response: None,
+            passphrase_request: None,
+            passphrase_response_identifier: None,
+            tx_passphrase_publication: None,
             peer_eap_version: 0,
             tx_nonce_counter: 0,
+            rx_last_nonce: None,
         }
     }
 
@@ -989,7 +1071,78 @@ impl EapSrpClientSession {
         self.rx_passphrase.as_deref()
     }
 
+    /// Media transmit passphrase confirmed by the current SRP exchange.
+    pub fn tx_media_passphrase(&self) -> Option<&[u8]> {
+        if !self.authenticated() {
+            return None;
+        }
+        if self.use_session_key_as_passphrase {
+            self.session_key().map(|key| key.as_slice())
+        } else {
+            self.tx_passphrase.as_deref()
+        }
+    }
+
+    pub fn negotiated_v4(&self) -> bool {
+        self.authenticated()
+            && self.eap_version >= EAPOL_VERSION_4
+            && self.peer_eap_version >= EAPOL_VERSION_4
+    }
+
     pub fn handle_frame(&mut self, frame: &EapolFrame) -> Result<Option<EapolFrame>> {
+        self.handle_frame_with_passphrase(frame, None)
+    }
+
+    /// Request the peer's transmit passphrase over the authenticated v4 channel.
+    pub fn request_peer_passphrase(&mut self) -> Result<Option<EapolFrame>> {
+        self.passphrase_request = self.negotiated_v4().then_some(0xc1);
+        self.passphrase_request
+            .map(|id| eap_v4_passphrase_request(self.eap_version, id))
+            .transpose()
+    }
+
+    /// Stage the first transmit key for publication to a v4 authenticator.
+    /// The caller can resend the cached frame until its EAP Success arrives.
+    pub fn stage_tx_passphrase_publication(&mut self) -> Result<()> {
+        if self.use_session_key_as_passphrase || !self.negotiated_v4() {
+            return Ok(());
+        }
+        let Some(passphrase) = self.tx_passphrase.as_deref() else {
+            return Ok(());
+        };
+        if self.tx_passphrase_publication.is_some() {
+            return Ok(());
+        }
+        // Client pushes use the low identifier range. Peer requests use bit 6.
+        let mut id = [0];
+        getrandom::getrandom(&mut id).map_err(|_| Error::RandomNonce)?;
+        let id = id[0] & 0x3f;
+        let key = Zeroizing::new(*self.session_key().ok_or(Error::InvalidEapPacket)?);
+        let response = encode_v4_media_passphrase(
+            passphrase,
+            id,
+            key.as_slice(),
+            true,
+            self.tx_nonce_counter,
+        )?;
+        let frame = EapolFrame::eap(self.eap_version, &response.into_eap_response(id))?;
+        self.tx_nonce_counter = self.tx_nonce_counter.wrapping_add(1);
+        self.tx_passphrase_publication = Some((id, frame));
+        Ok(())
+    }
+
+    /// The cached v4 publication while it awaits the peer's acknowledgment.
+    pub fn pending_tx_passphrase_publication(&self) -> Option<&EapolFrame> {
+        self.tx_passphrase_publication
+            .as_ref()
+            .map(|(_, frame)| frame)
+    }
+
+    pub fn handle_frame_with_passphrase(
+        &mut self,
+        frame: &EapolFrame,
+        configured_tx: Option<&[u8]>,
+    ) -> Result<Option<EapolFrame>> {
         self.peer_eap_version = self.peer_eap_version.max(frame.version);
         match frame.packet_type {
             EAPOL_TYPE_LOGOFF | EAPOL_TYPE_START => {
@@ -1007,22 +1160,76 @@ impl EapSrpClientSession {
                         return Ok(Some(cached_response.clone()));
                     }
                 }
-                let response = self.handle_request(frame.version, &packet)?;
+                let response = self.handle_request(frame.version, &packet, configured_tx)?;
                 if let Some(response) = &response {
                     self.last_request = Some((packet, response.clone()));
                 }
                 Ok(response)
+            }
+            EapCode::Success
+                if self.negotiated_v4()
+                    && frame.version >= EAPOL_VERSION_4
+                    && (self.passphrase_response_identifier == Some(packet.identifier)
+                        || self
+                            .tx_passphrase_publication
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == packet.identifier)) =>
+            {
+                self.tx_passphrase_publication = None;
+                Ok(None)
             }
             EapCode::Success => Err(Error::InvalidEapPacket),
             EapCode::Failure => {
                 self.clear_exchange();
                 Err(Error::InvalidEapPacket)
             }
+            EapCode::Response if self.negotiated_v4() && frame.version >= EAPOL_VERSION_4 => {
+                if self
+                    .passphrase_request
+                    .is_some_and(|id| id != packet.identifier)
+                {
+                    return Err(Error::InvalidEapPacket);
+                }
+                if let Some((previous, reply)) = &self.last_passphrase_response {
+                    if *previous == packet {
+                        return Ok(Some(reply.clone()));
+                    }
+                }
+                let message = EapSrpMessage::from_eap_packet(&packet)?;
+                if message.subtype != EapSrpSubtype::PassphraseRequestResponse {
+                    return Err(Error::InvalidEapPacket);
+                }
+                let key = Zeroizing::new(*self.session_key().ok_or(Error::InvalidEapPacket)?);
+                let passphrase = SrpPassphrase::decode_response_v4(
+                    packet.identifier,
+                    &*key,
+                    false,
+                    &message.data,
+                    &mut self.rx_last_nonce,
+                )?;
+                let SrpPassphrase::Passphrase(passphrase) = passphrase else {
+                    return Err(Error::InvalidEapPacket);
+                };
+                if let Some(old) = &mut self.rx_passphrase {
+                    old.zeroize();
+                }
+                self.rx_passphrase = Some(passphrase);
+                self.passphrase_request = None;
+                let reply =
+                    EapolFrame::eap(self.eap_version, &EapPacket::success(packet.identifier))?;
+                self.last_passphrase_response = Some((packet, reply.clone()));
+                Ok(Some(reply))
+            }
             EapCode::Response => Err(Error::InvalidEapPacket),
         }
     }
 
-    fn handle_request(&mut self, version: u8, packet: &EapPacket) -> Result<Option<EapolFrame>> {
+    fn handle_request(
+        &mut self,
+        version: u8,
+        packet: &EapPacket,
+        configured_tx: Option<&[u8]>,
+    ) -> Result<Option<EapolFrame>> {
         match packet.eap_type {
             Some(EAP_TYPE_IDENTITY) => {
                 self.clear_exchange();
@@ -1033,7 +1240,7 @@ impl EapSrpClientSession {
             }
             Some(EAP_TYPE_SRP_SHA1) => {
                 let message = EapSrpMessage::from_eap_packet(packet)?;
-                self.handle_srp_request(version, packet.identifier, message)
+                self.handle_srp_request(version, packet.identifier, message, configured_tx)
             }
             _ => Err(Error::UnexpectedEapMessage {
                 state: "client request state",
@@ -1049,6 +1256,7 @@ impl EapSrpClientSession {
         version: u8,
         identifier: u8,
         message: EapSrpMessage,
+        configured_tx: Option<&[u8]>,
     ) -> Result<Option<EapolFrame>> {
         match message.subtype {
             EapSrpSubtype::Challenge if self.state == ClientAuthState::AwaitingChallenge => {
@@ -1112,29 +1320,32 @@ impl EapSrpClientSession {
                 Ok(Some(EapolFrame::eap(self.eap_version, &response)?))
             }
             EapSrpSubtype::PassphraseRequestResponse => {
-                if self.state != ClientAuthState::Authenticated {
+                if self.state != ClientAuthState::Authenticated || !message.data.is_empty() {
                     return Err(Error::InvalidEapPacket);
                 }
                 let Some(key) = self.session_key().copied() else {
                     return Err(Error::InvalidEapPacket);
                 };
-                let passphrase = if self.use_session_key_as_passphrase {
-                    SrpPassphrase::UseSessionKey
-                } else {
-                    SrpPassphrase::Passphrase(self.tx_passphrase.clone().unwrap_or_default())
-                };
-                let response = if self.eap_version >= EAPOL_VERSION_4
-                    && self.peer_eap_version >= EAPOL_VERSION_4
-                {
-                    let response = passphrase.encode_response_v4(
+                let response = if self.negotiated_v4() {
+                    let Some(passphrase) = self.tx_media_passphrase().or(configured_tx) else {
+                        return Ok(None);
+                    };
+                    let response = encode_v4_media_passphrase(
+                        passphrase,
                         identifier,
                         &key,
                         true,
                         self.tx_nonce_counter,
                     )?;
                     self.tx_nonce_counter = self.tx_nonce_counter.wrapping_add(1);
+                    self.passphrase_response_identifier = Some(identifier);
                     response
                 } else {
+                    let passphrase = if self.use_session_key_as_passphrase {
+                        SrpPassphrase::UseSessionKey
+                    } else {
+                        SrpPassphrase::Passphrase(self.tx_passphrase.clone().unwrap_or_default())
+                    };
                     passphrase.encode_response(identifier, &key)?
                 }
                 .into_eap_response(identifier);
@@ -1166,7 +1377,12 @@ impl EapSrpClientSession {
         }
         self.rx_passphrase = None;
         self.last_request = None;
+        self.last_passphrase_response = None;
+        self.passphrase_request = None;
+        self.passphrase_response_identifier = None;
+        self.tx_passphrase_publication = None;
         self.tx_nonce_counter = 0;
+        self.rx_last_nonce = None;
     }
 }
 
@@ -1195,19 +1411,50 @@ enum AuthenticatorAuthState {
 #[derive(Clone, PartialEq, Eq)]
 pub struct EapSrpAuthenticatorSession {
     store: SrpCredentialStore,
+    provider: Option<VerifierProvider>,
+    verifier_maximum: SrpHashVersion,
+    next_generation_check: Option<Instant>,
+    reauthentication: Option<SrpReauthentication>,
     eap_version: u8,
     next_identifier: u8,
     username: Option<String>,
     srp: Option<SrpAuthenticator>,
     state: AuthenticatorAuthState,
     use_session_key_as_passphrase: bool,
+    tx_passphrase: Option<Vec<u8>>,
     rx_passphrase: Option<Vec<u8>>,
     srp_compat_legacy: bool,
     identifier_ready: bool,
     expensive_operations: u8,
     last_response: Option<(EapPacket, EapolFrame)>,
+    last_handshake_progress: Option<Instant>,
     peer_eap_version: u8,
     rx_last_nonce: Option<u64>,
+    tx_nonce_counter: u64,
+    passphrase_request: Option<u8>,
+    passphrase_response_identifier: Option<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SrpReauthentication {
+    previous: Option<SrpMediaAuthorization>,
+    retry_at: Instant,
+    retries: u8,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SrpMediaAuthorization {
+    username: String,
+    key: [u8; SRP_SHA256_DIGEST_LENGTH],
+    rx_passphrase: Option<Vec<u8>>,
+    expires_at: Instant,
+}
+
+impl Drop for SrpMediaAuthorization {
+    fn drop(&mut self) {
+        self.key.zeroize();
+        self.rx_passphrase.zeroize();
+    }
 }
 
 impl EapSrpAuthenticatorSession {
@@ -1216,20 +1463,40 @@ impl EapSrpAuthenticatorSession {
         let identifier_ready = getrandom::getrandom(&mut identifier).is_ok();
         Self {
             store,
+            provider: None,
+            verifier_maximum: SrpHashVersion::CorrectSha256,
+            next_generation_check: None,
+            reauthentication: None,
             eap_version: EAPOL_VERSION_4,
             next_identifier: identifier[0],
             username: None,
             srp: None,
             state: AuthenticatorAuthState::Idle,
             use_session_key_as_passphrase: true,
+            tx_passphrase: None,
             rx_passphrase: None,
             srp_compat_legacy: false,
             identifier_ready,
             expensive_operations: 0,
             last_response: None,
+            last_handshake_progress: None,
             peer_eap_version: 0,
             rx_last_nonce: None,
+            tx_nonce_counter: 0,
+            passphrase_request: None,
+            passphrase_response_identifier: None,
         }
+    }
+
+    /// Create a session using a provider shared by the listener's peers.
+    pub fn from_verifier_provider(provider: Arc<dyn SrpVerifierProvider>) -> Self {
+        let mut session = Self::new(SrpCredentialStore::default());
+        session.provider = Some(VerifierProvider(provider));
+        session
+    }
+
+    pub fn has_verifier_provider(&self) -> bool {
+        self.provider.is_some()
     }
 
     pub fn with_eap_version(mut self, version: u8) -> Self {
@@ -1248,6 +1515,12 @@ impl EapSrpAuthenticatorSession {
         self
     }
 
+    pub fn with_tx_passphrase(mut self, passphrase: impl AsRef<[u8]>) -> Self {
+        self.use_session_key_as_passphrase = false;
+        self.tx_passphrase = Some(passphrase.as_ref().to_vec());
+        self
+    }
+
     pub fn with_session_key_passphrase(mut self, enabled: bool) -> Self {
         self.use_session_key_as_passphrase = enabled;
         self
@@ -1260,11 +1533,20 @@ impl EapSrpAuthenticatorSession {
     }
 
     pub fn authenticated(&self) -> bool {
+        self.proof_complete() || self.previous_media_authorization().is_some()
+    }
+
+    /// Whether the current exchange is complete. A bounded refresh can
+    /// retain media permission while this returns false.
+    pub fn proof_complete(&self) -> bool {
         self.state == AuthenticatorAuthState::Authenticated
     }
 
     pub fn authenticated_username(&self) -> Option<&str> {
-        if self.authenticated() {
+        if self.reauthentication.is_some() {
+            self.previous_media_authorization()
+                .map(|old| old.username.as_str())
+        } else if self.proof_complete() {
             self.username.as_deref()
         } else {
             None
@@ -1276,6 +1558,9 @@ impl EapSrpAuthenticatorSession {
         username: impl Into<String>,
         password: impl AsRef<[u8]>,
     ) -> Result<SrpUserRecord> {
+        if self.provider.is_some() {
+            return Err(Error::ExternalSrpVerifierProvider);
+        }
         self.store.stage_password(username, password)
     }
 
@@ -1284,28 +1569,213 @@ impl EapSrpAuthenticatorSession {
     }
 
     pub fn current_generation(&self, username: &str) -> Option<u64> {
-        self.store.current(username).map(|record| record.generation)
+        match &self.provider {
+            Some(provider) => {
+                provider
+                    .0
+                    .current_generation(username, SrpHashVersion::CorrectSha256, 0)
+            }
+            None => self.store.current(username).map(|record| record.generation),
+        }
     }
 
     pub fn session_key(&self) -> Option<&[u8; SRP_SHA256_DIGEST_LENGTH]> {
+        if self.reauthentication.is_some() {
+            return self.previous_media_authorization().map(|old| &old.key);
+        }
         self.srp.as_ref().and_then(SrpAuthenticator::session_key)
     }
 
     pub fn rx_passphrase(&self) -> Option<&[u8]> {
+        if self.reauthentication.is_some() {
+            return self
+                .previous_media_authorization()
+                .and_then(|old| old.rx_passphrase.as_deref());
+        }
         self.rx_passphrase.as_deref()
     }
 
+    fn previous_media_authorization(&self) -> Option<&SrpMediaAuthorization> {
+        self.reauthentication
+            .as_ref()?
+            .previous
+            .as_ref()
+            .filter(|old| Instant::now() < old.expires_at)
+    }
+
+    /// Media transmit passphrase confirmed by the current SRP exchange.
+    pub fn tx_media_passphrase(&self) -> Option<&[u8]> {
+        if !self.authenticated() {
+            return None;
+        }
+        if self.use_session_key_as_passphrase {
+            self.session_key().map(|key| key.as_slice())
+        } else {
+            self.tx_passphrase.as_deref()
+        }
+    }
+
+    pub fn negotiated_v4(&self) -> bool {
+        // The old keys can still carry media while a new proof is pending.
+        // V4 passphrase exchange resumes only with the verified new SRP key.
+        self.proof_complete()
+            && self.eap_version >= EAPOL_VERSION_4
+            && self.peer_eap_version >= EAPOL_VERSION_4
+    }
+
     pub fn request_identity(&mut self) -> Result<EapolFrame> {
+        self.request_identity_at(Instant::now())
+    }
+
+    /// Next provider generation check, proof request retry, or authorization expiry.
+    pub fn next_reauthentication_at(&self) -> Option<Instant> {
+        if let Some(refresh) = &self.reauthentication {
+            return Some(
+                refresh
+                    .previous
+                    .as_ref()
+                    .map_or(refresh.retry_at, |old| refresh.retry_at.min(old.expires_at)),
+            );
+        }
+        self.next_generation_check
+    }
+
+    /// Drive verifier generation checks and retransmit pending proof requests.
+    /// The prior media authorization expires independently of the new proof.
+    pub fn poll_reauthentication(&mut self, now: Instant) -> Result<Option<EapolFrame>> {
+        self.expire_reauthentication(now);
+        if let Some(refresh) = &mut self.reauthentication {
+            if now < refresh.retry_at {
+                return Ok(None);
+            }
+            refresh.retries += 1;
+            refresh.retry_at = now + SRP_REAUTH_RETRY;
+            return match self.state {
+                AuthenticatorAuthState::AwaitingIdentity(identifier) => {
+                    EapolFrame::eap(self.eap_version, &EapPacket::identity_request(identifier))
+                        .map(Some)
+                }
+                _ => Ok(self
+                    .last_response
+                    .as_ref()
+                    .map(|(_, request)| request.clone())),
+            };
+        }
+        if !self.next_generation_check.is_some_and(|at| now >= at) {
+            return Ok(None);
+        }
+        let Some((provider, srp)) = self.provider.as_ref().zip(self.srp.as_ref()) else {
+            self.next_generation_check = None;
+            return Ok(None);
+        };
+        let record = &srp.record;
+        self.next_generation_check = Some(now + SRP_GENERATION_INTERVAL);
+        if record.generation != 0
+            && provider.0.current_generation(
+                &record.username,
+                self.verifier_maximum,
+                record.generation,
+            ) == Some(record.generation)
+        {
+            return Ok(None);
+        }
+        let previous = SrpMediaAuthorization {
+            username: record.username.clone(),
+            key: *srp.session_key().ok_or(Error::InvalidEapPacket)?,
+            rx_passphrase: self.rx_passphrase.take(),
+            expires_at: now + SRP_REAUTH_WINDOW,
+        };
+        let frame = self.request_identity_at(now)?;
+        self.reauthentication = Some(SrpReauthentication {
+            previous: Some(previous),
+            retry_at: now + SRP_REAUTH_RETRY,
+            retries: 0,
+        });
+        Ok(Some(frame))
+    }
+
+    fn expire_reauthentication(&mut self, now: Instant) {
+        if let Some(refresh) = &mut self.reauthentication {
+            if refresh
+                .previous
+                .as_ref()
+                .is_some_and(|old| now >= old.expires_at)
+            {
+                refresh.previous = None;
+            }
+            // Allow one full interval after the final request for its response.
+            if refresh.retries == SRP_REAUTH_MAX_RETRIES && now >= refresh.retry_at {
+                self.clear_exchange();
+            }
+        }
+    }
+
+    fn request_identity_at(&mut self, now: Instant) -> Result<EapolFrame> {
         self.clear_exchange();
         let identifier = self.next_identifier()?;
         self.state = AuthenticatorAuthState::AwaitingIdentity(identifier);
+        self.last_handshake_progress = Some(now);
         EapolFrame::eap(self.eap_version, &EapPacket::identity_request(identifier))
     }
 
+    fn handle_start_at(&mut self, now: Instant) -> Result<Option<EapolFrame>> {
+        if self.reauthentication.is_some()
+            || self.last_handshake_progress.is_some_and(|progress| {
+                now.saturating_duration_since(progress) < SRP_START_IDLE_LIMIT
+            })
+        {
+            return match self.state {
+                AuthenticatorAuthState::AwaitingIdentity(identifier) => {
+                    EapolFrame::eap(self.eap_version, &EapPacket::identity_request(identifier))
+                        .map(Some)
+                }
+                // An unsolicited repeated SRP challenge can make the client
+                // generate a new key. Keep the current request and proof.
+                AuthenticatorAuthState::AwaitingClientKey(_)
+                | AuthenticatorAuthState::AwaitingClientProof(_)
+                | AuthenticatorAuthState::AwaitingClientAck(_) => Ok(None),
+                _ => self.request_identity_at(now).map(Some),
+            };
+        }
+        self.request_identity_at(now).map(Some)
+    }
+
     pub fn handle_frame(&mut self, frame: &EapolFrame) -> Result<Option<EapolFrame>> {
+        self.handle_frame_with_passphrase(frame, None)
+    }
+
+    /// Request the peer's transmit passphrase over the authenticated v4 channel.
+    pub fn request_peer_passphrase(&mut self) -> Result<Option<EapolFrame>> {
+        if !self.negotiated_v4() {
+            return Ok(None);
+        }
+        let identifier = self.next_identifier()? & 0x3f | 0x40;
+        self.passphrase_request = Some(identifier);
+        Ok(Some(eap_v4_passphrase_request(
+            self.eap_version,
+            identifier,
+        )?))
+    }
+
+    pub fn handle_frame_with_passphrase(
+        &mut self,
+        frame: &EapolFrame,
+        configured_tx: Option<&[u8]>,
+    ) -> Result<Option<EapolFrame>> {
+        self.handle_frame_with_clock(frame, configured_tx, Instant::now)
+    }
+
+    fn handle_frame_with_clock(
+        &mut self,
+        frame: &EapolFrame,
+        configured_tx: Option<&[u8]>,
+        clock: impl Fn() -> Instant,
+    ) -> Result<Option<EapolFrame>> {
+        let now = clock();
+        self.expire_reauthentication(now);
         self.peer_eap_version = self.peer_eap_version.max(frame.version);
         match frame.packet_type {
-            EAPOL_TYPE_START => Ok(Some(self.request_identity()?)),
+            EAPOL_TYPE_START => self.handle_start_at(now),
             EAPOL_TYPE_LOGOFF => {
                 self.clear_exchange();
                 Ok(None)
@@ -1319,7 +1789,18 @@ impl EapSrpAuthenticatorSession {
                                 return Ok(Some(cached_request.clone()));
                             }
                         }
+                        let state = self.state;
                         let request = self.handle_response(frame.version, &packet)?;
+                        if state != self.state {
+                            // SRP modular arithmetic can take measurable time.
+                            // The retry interval starts when the request is ready.
+                            let progress = clock();
+                            self.last_handshake_progress = Some(progress);
+                            if let Some(refresh) = &mut self.reauthentication {
+                                refresh.retry_at = progress + SRP_REAUTH_RETRY;
+                                refresh.retries = 0;
+                            }
+                        }
                         if let Some(request) = &request {
                             self.last_response = Some((packet, request.clone()));
                         }
@@ -1335,7 +1816,21 @@ impl EapSrpAuthenticatorSession {
                                     .is_some() =>
                         {
                             self.state = AuthenticatorAuthState::Authenticated;
+                            self.reauthentication = None;
+                            self.next_generation_check = self
+                                .provider
+                                .as_ref()
+                                .map(|_| now + SRP_GENERATION_INTERVAL);
                             self.expensive_operations = 0;
+                            self.last_handshake_progress = None;
+                            Ok(None)
+                        }
+                        AuthenticatorAuthState::Authenticated
+                            if self.negotiated_v4()
+                                && frame.version >= EAPOL_VERSION_4
+                                && self.passphrase_response_identifier
+                                    == Some(packet.identifier) =>
+                        {
                             Ok(None)
                         }
                         _ => Err(Error::InvalidEapPacket),
@@ -1343,6 +1838,31 @@ impl EapSrpAuthenticatorSession {
                     EapCode::Failure => {
                         self.clear_exchange();
                         Err(Error::InvalidEapPacket)
+                    }
+                    EapCode::Request
+                        if self.negotiated_v4() && frame.version >= EAPOL_VERSION_4 =>
+                    {
+                        let message = EapSrpMessage::from_eap_packet(&packet)?;
+                        if message.subtype != EapSrpSubtype::PassphraseRequestResponse
+                            || !message.data.is_empty()
+                        {
+                            return Err(Error::InvalidEapPacket);
+                        }
+                        let Some(passphrase) = self.tx_media_passphrase().or(configured_tx) else {
+                            return Ok(None);
+                        };
+                        let key = self.session_key().ok_or(Error::InvalidEapPacket)?;
+                        let response = encode_v4_media_passphrase(
+                            passphrase,
+                            packet.identifier,
+                            key,
+                            false,
+                            self.tx_nonce_counter,
+                        )?
+                        .into_eap_response(packet.identifier);
+                        self.tx_nonce_counter = self.tx_nonce_counter.wrapping_add(1);
+                        self.passphrase_response_identifier = Some(packet.identifier);
+                        Ok(Some(EapolFrame::eap(self.eap_version, &response)?))
                     }
                     EapCode::Request => Err(Error::InvalidEapPacket),
                 }
@@ -1379,11 +1899,28 @@ impl EapSrpAuthenticatorSession {
         } else {
             SrpHashVersion::LegacyMbedTlsSha256
         };
-        let record = self
-            .store
-            .lookup(&username, max_hash_version)
-            .ok_or(Error::InvalidEapPacket)?
-            .clone();
+        let record = match &self.provider {
+            Some(provider) => provider.0.lookup(&username, max_hash_version),
+            None => self.store.lookup(&username, max_hash_version).cloned(),
+        }
+        .filter(|record| record.username == username && record.hash_version <= max_hash_version)
+        .ok_or(Error::InvalidEapPacket)?;
+        if self.provider.is_some() {
+            if record.salt.is_empty()
+                || record.salt.len() > MAX_SRP_SALT_BYTES
+                || record.verifier.is_empty()
+                || record.verifier.len() > MAX_SRP_MODULUS_BYTES
+                || (record.use_default_2048_bit_group
+                    && (record.group.n_hex != SRP_2048_N_HEX
+                        || record.group.g != BigUint::from(2u8)))
+            {
+                return Err(Error::InvalidSrpGroup);
+            }
+            let verifier = BigUint::from_bytes_be(&record.verifier);
+            if verifier.is_zero() || verifier >= record.group.n {
+                return Err(Error::InvalidSrpGroup);
+            }
+        }
         let challenge = EapSrpChallenge {
             server_name: Vec::new(),
             salt: record.salt.clone(),
@@ -1395,6 +1932,7 @@ impl EapSrpAuthenticatorSession {
             record,
             self.srp_compat_legacy,
         )?);
+        self.verifier_maximum = max_hash_version;
         let identifier = self.next_identifier()?;
         let request = challenge.into_eap_request(identifier);
         self.state = AuthenticatorAuthState::AwaitingClientKey(identifier);
@@ -1451,30 +1989,36 @@ impl EapSrpAuthenticatorSession {
             EapSrpSubtype::PassphraseRequestResponse
                 if self.state == AuthenticatorAuthState::Authenticated =>
             {
+                if self.passphrase_request.is_some_and(|id| id != identifier) {
+                    return Err(Error::InvalidEapPacket);
+                }
                 let Some(key) = self.session_key().copied() else {
                     return Err(Error::InvalidEapPacket);
                 };
-                self.rx_passphrase = Some(
-                    match if self.eap_version >= EAPOL_VERSION_4
-                        && self.peer_eap_version >= EAPOL_VERSION_4
-                    {
-                        if version < EAPOL_VERSION_4 {
-                            return Err(Error::InvalidEapPacket);
-                        }
-                        SrpPassphrase::decode_response_v4(
-                            identifier,
-                            &key,
-                            true,
-                            &message.data,
-                            &mut self.rx_last_nonce,
-                        )?
-                    } else {
-                        SrpPassphrase::decode_response(identifier, &key, &message.data)?
-                    } {
-                        SrpPassphrase::UseSessionKey => key.to_vec(),
-                        SrpPassphrase::Passphrase(passphrase) => passphrase,
-                    },
-                );
+                let passphrase = match if self.eap_version >= EAPOL_VERSION_4
+                    && self.peer_eap_version >= EAPOL_VERSION_4
+                {
+                    if version < EAPOL_VERSION_4 {
+                        return Err(Error::InvalidEapPacket);
+                    }
+                    SrpPassphrase::decode_response_v4(
+                        identifier,
+                        &key,
+                        true,
+                        &message.data,
+                        &mut self.rx_last_nonce,
+                    )?
+                } else {
+                    SrpPassphrase::decode_response(identifier, &key, &message.data)?
+                } {
+                    SrpPassphrase::UseSessionKey => key.to_vec(),
+                    SrpPassphrase::Passphrase(passphrase) => passphrase,
+                };
+                if let Some(old) = &mut self.rx_passphrase {
+                    old.zeroize();
+                }
+                self.rx_passphrase = Some(passphrase);
+                self.passphrase_request = None;
                 let response = EapPacket::success(identifier);
                 Ok(Some(EapolFrame::eap(self.eap_version, &response)?))
             }
@@ -1503,18 +2047,27 @@ impl EapSrpAuthenticatorSession {
     fn clear_exchange(&mut self) {
         self.username = None;
         self.srp = None;
+        self.next_generation_check = None;
+        self.reauthentication = None;
         self.state = AuthenticatorAuthState::Idle;
         if let Some(passphrase) = &mut self.rx_passphrase {
             passphrase.zeroize();
         }
         self.rx_passphrase = None;
         self.last_response = None;
+        self.last_handshake_progress = None;
         self.rx_last_nonce = None;
+        self.tx_nonce_counter = 0;
+        self.passphrase_request = None;
+        self.passphrase_response_identifier = None;
     }
 }
 
 impl Drop for EapSrpAuthenticatorSession {
     fn drop(&mut self) {
+        if let Some(passphrase) = &mut self.tx_passphrase {
+            passphrase.zeroize();
+        }
         if let Some(passphrase) = &mut self.rx_passphrase {
             passphrase.zeroize();
         }
@@ -2000,6 +2553,7 @@ fn sha256_join(parts: &[Vec<u8>]) -> [u8; SRP_SHA256_DIGEST_LENGTH] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     const SRP_TEST_N_512: &str = concat!(
         "D66AAFE8E245F9AC245A199F62CE61AB8FA90A4D80C71CD2ADFD0B9DA163B29F2A34AFBDB3B",
@@ -2056,6 +2610,47 @@ mod tests {
         let decoded = EapSrpChallenge::decode(&message.data).unwrap();
         assert_eq!(decoded.salt, hex(SAMPLE_SALT));
         assert!(decoded.group.is_none());
+    }
+
+    #[test]
+    fn srp_explicit_challenge_accepts_only_librist_eight_byte_padding() {
+        let salt = hex(SAMPLE_SALT);
+        let generator_offset = 6 + salt.len();
+        let challenge = EapSrpChallenge {
+            server_name: Vec::new(),
+            salt,
+            group: Some(SrpGroup::default_2048()),
+        };
+        let canonical = challenge.encode_message().unwrap().data;
+        assert_eq!(EapSrpChallenge::decode(&canonical).unwrap(), challenge);
+
+        let mut padded = canonical.clone();
+        padded.extend_from_slice(&[0; 8]);
+        let decoded = EapSrpChallenge::decode(&padded).unwrap();
+        assert_eq!(decoded, challenge);
+        assert_eq!(decoded.encode_message().unwrap().data, canonical);
+
+        for padding in [1, 7, 9, 16] {
+            let mut malformed = canonical.clone();
+            malformed.resize(malformed.len() + padding, 0);
+            assert_eq!(
+                EapSrpChallenge::decode(&malformed),
+                Err(Error::InvalidSrpGroup)
+            );
+        }
+
+        let mut too_short = [0, 0, 0, 1, 1, 0, 1, 2, 3].to_vec();
+        too_short.extend_from_slice(&[0; 8]);
+        assert_eq!(
+            EapSrpChallenge::decode(&too_short),
+            Err(Error::InvalidSrpGroup)
+        );
+
+        padded[generator_offset] = 1;
+        assert_eq!(
+            EapSrpChallenge::decode(&padded),
+            Err(Error::InvalidSrpGroup)
+        );
     }
 
     #[test]
@@ -2141,22 +2736,27 @@ mod tests {
         let mut authenticator = EapSrpAuthenticatorSession::new(store).with_initial_identifier(41);
         let mut client = EapSrpClientSession::new("rist", b"mainprofile");
 
-        let identity_request = authenticator
-            .handle_frame(&client.start())
-            .unwrap()
-            .unwrap();
+        let start = client.start();
+        let identity_request = authenticator.handle_frame(&start).unwrap().unwrap();
+        assert_eq!(
+            authenticator.handle_frame(&start).unwrap().as_ref(),
+            Some(&identity_request)
+        );
         let identity_response = client.handle_frame(&identity_request).unwrap().unwrap();
         let challenge = authenticator
             .handle_frame(&identity_response)
             .unwrap()
             .unwrap();
+        assert!(authenticator.handle_frame(&start).unwrap().is_none());
         let client_key = client.handle_frame(&challenge).unwrap().unwrap();
         let server_key = authenticator.handle_frame(&client_key).unwrap().unwrap();
+        assert!(authenticator.handle_frame(&start).unwrap().is_none());
         let client_validator = client.handle_frame(&server_key).unwrap().unwrap();
         let server_validator = authenticator
             .handle_frame(&client_validator)
             .unwrap()
             .unwrap();
+        assert!(authenticator.handle_frame(&start).unwrap().is_none());
         let success = client.handle_frame(&server_validator).unwrap().unwrap();
         authenticator.handle_frame(&success).unwrap();
 
@@ -2171,6 +2771,56 @@ mod tests {
             authenticator.rx_passphrase(),
             authenticator.session_key().map(|key| key.as_slice())
         );
+
+        let request = authenticator.request_peer_passphrase().unwrap().unwrap();
+        let response = client.handle_frame(&request).unwrap().unwrap();
+        let ack = authenticator.handle_frame(&response).unwrap().unwrap();
+        assert!(client.handle_frame(&ack).unwrap().is_none());
+
+        let request = client.request_peer_passphrase().unwrap().unwrap();
+        let response = authenticator.handle_frame(&request).unwrap().unwrap();
+        let ack = client.handle_frame(&response).unwrap().unwrap();
+        assert!(authenticator.handle_frame(&ack).unwrap().is_none());
+    }
+
+    #[test]
+    fn v4_client_publishes_a_passphrase_only_after_proof_and_requires_a_matching_ack() {
+        let mut store = SrpCredentialStore::new();
+        store.stage_password("rist", b"login").unwrap();
+        let mut authenticator = EapSrpAuthenticatorSession::new(store);
+        let mut client = EapSrpClientSession::new("rist", b"login").with_tx_passphrase(b"media");
+        client.stage_tx_passphrase_publication().unwrap();
+        assert!(client.pending_tx_passphrase_publication().is_none());
+
+        let mut outgoing = client.start();
+        for _ in 0..4 {
+            let request = authenticator.handle_frame(&outgoing).unwrap().unwrap();
+            outgoing = client.handle_frame(&request).unwrap().unwrap();
+        }
+        authenticator.handle_frame(&outgoing).unwrap();
+        client.stage_tx_passphrase_publication().unwrap();
+        let publication = client.pending_tx_passphrase_publication().unwrap().clone();
+        let id = publication.eap_packet().unwrap().identifier;
+        assert_eq!(id & 0xc0, 0);
+        for (version, identifier) in [(4, id ^ 1), (3, id)] {
+            let wrong_ack = EapolFrame::eap(version, &EapPacket::success(identifier)).unwrap();
+            assert_eq!(
+                client.handle_frame(&wrong_ack),
+                Err(Error::InvalidEapPacket)
+            );
+            assert_eq!(
+                client.pending_tx_passphrase_publication(),
+                Some(&publication)
+            );
+        }
+        let ack = authenticator.handle_frame(&publication).unwrap().unwrap();
+        assert_eq!(authenticator.rx_passphrase(), Some(b"media".as_slice()));
+        assert_eq!(
+            authenticator.handle_frame(&publication).unwrap(),
+            Some(ack.clone())
+        );
+        assert_eq!(client.handle_frame(&ack).unwrap(), None);
+        assert!(client.pending_tx_passphrase_publication().is_none());
     }
 
     #[test]
@@ -2211,6 +2861,236 @@ mod tests {
         assert_ne!(&message.data[1..], b"next-secret");
         let decoded = SrpPassphrase::decode_response(44, &key, &message.data).unwrap();
         assert_eq!(decoded, SrpPassphrase::Passphrase(b"next-secret".to_vec()));
+    }
+
+    #[test]
+    fn application_verifier_refresh_keeps_old_proof_only_until_new_proof_or_expiry() {
+        struct Provider {
+            records: [SrpUserRecord; 2],
+            generation: AtomicUsize,
+            lookups: AtomicUsize,
+            checks: AtomicUsize,
+        }
+
+        impl SrpVerifierProvider for Provider {
+            fn lookup(&self, username: &str, maximum: SrpHashVersion) -> Option<SrpUserRecord> {
+                assert_eq!(username, "rist");
+                assert_eq!(maximum, SrpHashVersion::CorrectSha256);
+                self.lookups.fetch_add(1, Relaxed);
+                self.records
+                    .get(self.generation.load(Relaxed).wrapping_sub(1))
+                    .cloned()
+            }
+
+            fn current_generation(
+                &self,
+                username: &str,
+                maximum: SrpHashVersion,
+                cached: u64,
+            ) -> Option<u64> {
+                assert_eq!(username, "rist");
+                assert_eq!(maximum, SrpHashVersion::CorrectSha256);
+                let index = self.checks.fetch_add(1, Relaxed);
+                assert_eq!(cached, if index < 2 { 1 } else { 2 });
+                let generation = self.generation.load(Relaxed);
+                (generation != 0).then_some(generation as u64)
+            }
+        }
+
+        fn prove(
+            server: &mut EapSrpAuthenticatorSession,
+            client: &mut EapSrpClientSession,
+            mut request: EapolFrame,
+            now: Instant,
+        ) {
+            for _ in 0..4 {
+                let response = client.handle_frame(&request).unwrap().unwrap();
+                if let Some(next) = server
+                    .handle_frame_with_clock(&response, None, || now)
+                    .unwrap()
+                {
+                    request = next;
+                } else {
+                    assert!(client.authenticated());
+                    assert!(server.proof_complete());
+                    return;
+                }
+            }
+            panic!("proof did not finish");
+        }
+
+        let records = [1, 2].map(|generation| {
+            SrpUserRecord::from_password_with_salt(
+                "rist",
+                b"secret",
+                [generation as u8; 16],
+                generation,
+                SrpHashVersion::CorrectSha256,
+                SrpGroup::default_2048(),
+                true,
+            )
+            .unwrap()
+        });
+        let provider = Arc::new(Provider {
+            records,
+            generation: AtomicUsize::new(1),
+            lookups: AtomicUsize::new(0),
+            checks: AtomicUsize::new(0),
+        });
+        let mut server = EapSrpAuthenticatorSession::from_verifier_provider(provider.clone());
+        let mut client = EapSrpClientSession::new("rist", b"secret");
+        let initial = Instant::now();
+        let identity = server
+            .handle_frame_with_clock(&client.start(), None, || initial)
+            .unwrap()
+            .unwrap();
+        prove(&mut server, &mut client, identity, initial);
+        let first_key = *server.session_key().unwrap();
+        assert_eq!(provider.lookups.load(Relaxed), 1);
+        let first_check = initial + SRP_GENERATION_INTERVAL;
+        assert_eq!(server.next_reauthentication_at(), Some(first_check));
+        assert!(server.poll_reauthentication(first_check).unwrap().is_none());
+        assert_eq!(provider.checks.load(Relaxed), 1);
+        assert_eq!(provider.lookups.load(Relaxed), 1);
+
+        provider.generation.store(2, Relaxed);
+        let rotated = first_check + SRP_GENERATION_INTERVAL;
+        let mut request = server.poll_reauthentication(rotated).unwrap().unwrap();
+        assert!(server.authenticated());
+        assert!(!server.proof_complete());
+        assert!(!server.negotiated_v4());
+        assert_eq!(server.authenticated_username(), Some("rist"));
+        assert_eq!(server.session_key(), Some(&first_key));
+        assert_eq!(server.rx_passphrase(), Some(first_key.as_slice()));
+        assert_eq!(provider.lookups.load(Relaxed), 1);
+        {
+            let mut unpolled = server.clone();
+            unpolled
+                .reauthentication
+                .as_mut()
+                .unwrap()
+                .previous
+                .as_mut()
+                .unwrap()
+                .expires_at = Instant::now();
+            assert!(!unpolled.authenticated());
+            assert!(unpolled.authenticated_username().is_none());
+            assert!(unpolled.session_key().is_none());
+            assert!(unpolled.rx_passphrase().is_none());
+            assert!(unpolled.tx_media_passphrase().is_none());
+        }
+        let start = client.start();
+        assert_eq!(
+            server
+                .handle_frame_with_clock(&start, None, || rotated)
+                .unwrap(),
+            Some(request.clone())
+        );
+        let mut now = rotated;
+        let stages = [
+            None,
+            Some(EapSrpSubtype::Challenge),
+            Some(EapSrpSubtype::ServerKeyOrClientValidator),
+            Some(EapSrpSubtype::ServerValidator),
+        ];
+        for subtype in stages {
+            let packet = request.eap_packet().unwrap();
+            assert_eq!(
+                EapSrpMessage::from_eap_packet(&packet)
+                    .ok()
+                    .map(|message| message.subtype),
+                subtype
+            );
+            let retry = now + SRP_REAUTH_RETRY;
+            assert_eq!(server.next_reauthentication_at(), Some(retry));
+            assert!(server
+                .poll_reauthentication(retry - Duration::from_millis(1))
+                .unwrap()
+                .is_none());
+            let operations = server.expensive_operations;
+            assert_eq!(
+                server.poll_reauthentication(retry).unwrap(),
+                Some(request.clone())
+            );
+            assert_eq!(server.expensive_operations, operations);
+            assert_eq!(server.authenticated(), retry < rotated + SRP_REAUTH_WINDOW);
+            if !server.authenticated() {
+                assert!(server.authenticated_username().is_none());
+                assert!(server.tx_media_passphrase().is_none());
+                assert!(server.rx_passphrase().is_none());
+                assert!(server.session_key().is_none());
+            }
+            let response = client.handle_frame(&request).unwrap().unwrap();
+            now = if subtype == Some(EapSrpSubtype::ServerKeyOrClientValidator) {
+                retry + Duration::from_millis(100)
+            } else {
+                retry
+            };
+            let clock_sampled = std::cell::Cell::new(false);
+            let next = server
+                .handle_frame_with_clock(&response, None, || {
+                    if clock_sampled.replace(true) {
+                        now
+                    } else {
+                        retry
+                    }
+                })
+                .unwrap();
+            if subtype == Some(EapSrpSubtype::ServerValidator) {
+                assert!(next.is_none());
+                assert!(now > rotated + SRP_REAUTH_WINDOW);
+                assert!(server.proof_complete());
+                assert_eq!(server.session_key(), client.session_key());
+            } else {
+                request = next.unwrap();
+                // Duplicated input can repeat its cached request without
+                // advancing the proof or extending the timer.
+                let duplicate = now + Duration::from_millis(10);
+                assert_eq!(
+                    server
+                        .handle_frame_with_clock(&response, None, || duplicate)
+                        .unwrap(),
+                    Some(request.clone())
+                );
+                assert_eq!(
+                    server.next_reauthentication_at(),
+                    Some(now + SRP_REAUTH_RETRY)
+                );
+            }
+        }
+        assert_ne!(server.session_key(), Some(&first_key));
+        assert_eq!(provider.lookups.load(Relaxed), 2);
+
+        provider.generation.store(0, Relaxed);
+        let removed = now + SRP_GENERATION_INTERVAL;
+        let unanswered = server.poll_reauthentication(removed).unwrap().unwrap();
+        assert!(server.authenticated());
+        for attempt in 1..=SRP_REAUTH_MAX_RETRIES {
+            let at = removed + SRP_REAUTH_RETRY * u32::from(attempt);
+            assert_eq!(server.next_reauthentication_at(), Some(at));
+            assert_eq!(
+                server.poll_reauthentication(at).unwrap(),
+                Some(unanswered.clone())
+            );
+            assert_eq!(server.authenticated(), at < removed + SRP_REAUTH_WINDOW);
+        }
+        assert!(!server.authenticated());
+        assert!(server.session_key().is_none());
+        assert!(server.rx_passphrase().is_none());
+        let exhausted = removed + SRP_REAUTH_RETRY * (u32::from(SRP_REAUTH_MAX_RETRIES) + 1);
+        assert_eq!(server.next_reauthentication_at(), Some(exhausted));
+        assert!(server.poll_reauthentication(exhausted).unwrap().is_none());
+        assert!(server.next_reauthentication_at().is_none());
+
+        provider.generation.store(2, Relaxed);
+        let restarted = server
+            .handle_frame_with_clock(&client.start(), None, || exhausted)
+            .unwrap()
+            .unwrap();
+        assert_ne!(restarted, unanswered);
+        assert!(!server.authenticated());
+        prove(&mut server, &mut client, restarted, exhausted);
+        assert_eq!(provider.lookups.load(Relaxed), 3);
     }
 
     #[test]
@@ -2267,6 +3147,37 @@ mod tests {
         let frame = EapolFrame::eap(EAPOL_VERSION_4, &wrong_identifier).unwrap();
         assert!(authenticator.handle_frame(&frame).is_err());
         assert!(!authenticator.authenticated());
+    }
+
+    #[test]
+    fn start_can_restart_an_abandoned_srp_exchange_without_resetting_work_budget() {
+        let mut store = SrpCredentialStore::new();
+        store.stage_password("rist", b"secret").unwrap();
+        let mut authenticator = EapSrpAuthenticatorSession::new(store).with_initial_identifier(20);
+        let first_request = authenticator
+            .handle_start_at(Instant::now())
+            .unwrap()
+            .unwrap();
+        let response =
+            EapPacket::identity_response(first_request.eap_packet().unwrap().identifier, b"rist");
+        let response = EapolFrame::eap(EAPOL_VERSION_4, &response).unwrap();
+        authenticator.handle_frame(&response).unwrap().unwrap();
+        let work = authenticator.expensive_operations;
+        let progress = authenticator.last_handshake_progress.unwrap();
+        assert!(authenticator
+            .handle_start_at(progress + SRP_START_IDLE_LIMIT - Duration::from_millis(1))
+            .unwrap()
+            .is_none());
+        let restart = authenticator
+            .handle_start_at(progress + SRP_START_IDLE_LIMIT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            restart.eap_packet().unwrap().eap_type,
+            Some(EAP_TYPE_IDENTITY)
+        );
+        assert_ne!(restart, first_request);
+        assert_eq!(authenticator.expensive_operations, work);
     }
 
     #[test]

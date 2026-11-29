@@ -3,8 +3,10 @@
 
 use rist_core::packet::gre::{BufferNegotiation, GreKeepalive};
 use rist_core::packet::rtcp::{
-    encode_echo, encode_empty_receiver_report, encode_sdes_cname, Echo, EchoKind, NackMode,
+    decode_nacks_from_compound, encode_echo, encode_empty_receiver_report, encode_sdes_cname, Echo,
+    EchoKind, NackMode,
 };
+use rist_core::packet::rtp::RtpPacket;
 use rist_core::time::ntp_now;
 use rist_core::{PskKey, SrpCredentialStore};
 use rist_mio::{
@@ -12,7 +14,9 @@ use rist_mio::{
 };
 use rist_tools::{LossProxy, LossProxyConfig};
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::net::{
+    Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket,
+};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -175,6 +179,294 @@ fn librist_simple_sender_to_pure_rust_receiver() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn librist_multicast_sender_reaches_rust_asm_and_ssm_receivers() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    for (c_profile, rust_profile, encryption) in multicast_interop_profiles() {
+        for source_specific in [false, true] {
+            let port = next_even_test_port_pair();
+            let group = Ipv4Addr::new(
+                if source_specific { 232 } else { 239 },
+                252,
+                (port >> 8) as u8,
+                port as u8,
+            );
+            // An unbound librist caller uses the multicast route's source.
+            let route_probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+            route_probe.connect((group, port)).unwrap();
+            let source = route_probe.local_addr().unwrap().ip();
+            let source_filter = if source_specific {
+                format!("&source={source}")
+            } else {
+                String::new()
+            };
+            let mut receiver = rist::pure::Receiver::builder(rust_profile)
+                .listen_url(&format!(
+                    "rist://@{group}:{port}?ttl=1{source_filter}{encryption}"
+                ))
+                .unwrap()
+                .bind()
+                .unwrap();
+            let mut sender = rist::Sender::new(c_profile).unwrap();
+            sender
+                .add_peer(&format!("rist://{group}:{port}?ttl=1{encryption}"))
+                .unwrap();
+            sender.start().unwrap();
+
+            let payload = mpegts_payload_7("LIBRIST MULTICAST TO RUST");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut buf = [0u8; 1500];
+            'stream: loop {
+                sender.send(&payload).unwrap();
+                let slice_deadline = Instant::now() + Duration::from_millis(20);
+                while Instant::now() < slice_deadline {
+                    if let Some(received) = receiver.recv(&mut buf).unwrap() {
+                        assert_eq!(received.payload, payload);
+                        break 'stream;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "receiving {rust_profile:?} on {group}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rust_multicast_sender_reaches_librist_asm_and_ssm_receivers() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    for (c_profile, rust_profile, encryption) in multicast_interop_profiles() {
+        for source_specific in [false, true] {
+            let port = next_even_test_port_pair();
+            let group = Ipv4Addr::new(
+                if source_specific { 232 } else { 239 },
+                251,
+                (port >> 8) as u8,
+                port as u8,
+            );
+            let source_filter = if source_specific {
+                "&source=127.0.0.1"
+            } else {
+                ""
+            };
+            let mut receiver = rist::Receiver::new(c_profile).unwrap();
+            receiver
+                .add_peer(&format!(
+                    "rist://@{group}:{port}?miface=127.0.0.1{source_filter}{encryption}"
+                ))
+                .unwrap();
+            receiver.start().unwrap();
+            let mut sender = rist::pure::Sender::builder(rust_profile)
+                .peer_url(&format!(
+                    "rist://{group}:{port}?miface=lo&ttl=1{encryption}"
+                ))
+                .unwrap()
+                .connect()
+                .unwrap();
+
+            let payload = mpegts_payload_7("RUST MULTICAST TO LIBRIST");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                sender.send(&payload).unwrap();
+                if let Some(received) = receiver.read(Duration::from_millis(20)).unwrap() {
+                    assert_eq!(received.payload(), payload);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "receiving {c_profile:?} on {group}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn multicast_interop_profiles() -> [(rist::Profile, rist::pure::Profile, &'static str); 4] {
+    use rist::pure::Profile as Rust;
+    use rist::Profile as C;
+
+    [
+        (C::Simple, Rust::Simple, ""),
+        (C::Main, Rust::Main, ""),
+        (C::Advanced, Rust::Advanced, ""),
+        (
+            C::Advanced,
+            Rust::Advanced,
+            "&secret=group-key&aes-type=128",
+        ),
+    ]
+}
+
+#[test]
+fn rust_and_librist_interoperate_with_split_mpegts_and_pair_merge() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    for (c_profile, rust_profile) in [
+        (rist::Profile::Simple, rist::pure::Profile::Simple),
+        (rist::Profile::Main, rist::pure::Profile::Main),
+    ] {
+        let payload = mpegts_payload_7("LIBRIST PAIR SPLIT");
+        let port = next_even_test_port_pair();
+        let listen_url = format!("rist://@127.0.0.1:{port}?merge=pairs&buffer=100");
+        let sender_url = format!("rist://127.0.0.1:{port}?split=auto&buffer=100");
+        {
+            let mut receiver = rist::pure::Receiver::bind_url(rust_profile, &listen_url)
+                .unwrap()
+                .into_ordered(64, Duration::from_millis(100));
+            let mut sender = rist::Sender::new(c_profile).unwrap();
+            sender.add_peer(&sender_url).unwrap();
+            sender.start().unwrap();
+            let mut buf = [0u8; 1500];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            'stream: loop {
+                sender.send(&payload).unwrap();
+                let tick = Instant::now() + Duration::from_millis(20);
+                while Instant::now() < tick {
+                    if let Some(received) = receiver.recv(&mut buf).unwrap() {
+                        assert_eq!(received.payload, payload);
+                        break 'stream;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(Instant::now() < deadline, "librist {c_profile:?} sender");
+            }
+        }
+        {
+            let mut receiver = rist::Receiver::new(c_profile).unwrap();
+            receiver.add_peer(&listen_url).unwrap();
+            receiver.start().unwrap();
+            let mut sender = rist::pure::Sender::connect_url(rust_profile, &sender_url).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                sender.send(&payload).unwrap();
+                if let Some(received) = receiver.read(Duration::from_millis(20)).unwrap() {
+                    assert_eq!(received.payload(), payload);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "librist {c_profile:?} receiver");
+            }
+        }
+    }
+}
+
+#[test]
+fn clear_rust_reflector_delivers_librist_publisher_to_librist_subscriber() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let reflector = rist::pure::Receiver::bind_url(
+        rist::pure::Profile::Main,
+        "rist://@127.0.0.1:0?reflector=1",
+    )
+    .unwrap();
+    let rist::pure::Receiver::Main(mut reflector) = reflector else {
+        unreachable!("selected the Main profile");
+    };
+    let relay = reflector.local_addr().unwrap();
+    let caller_url = format!("rist://{relay}?buffer=100");
+    let mut subscriber = rist::Receiver::new(rist::Profile::Main).unwrap();
+    subscriber.add_peer(&caller_url).unwrap();
+    subscriber.start().unwrap();
+    let mut publisher = rist::Sender::new(rist::Profile::Main).unwrap();
+    publisher.add_peer(&caller_url).unwrap();
+    publisher.start().unwrap();
+
+    let payload = mpegts_payload_7("LIBRIST THROUGH RUST REFLECTOR");
+    let mut buf = [0u8; 10_000];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        publisher.send(&payload).unwrap();
+        while reflector.try_recv_event(&mut buf).unwrap().is_some() {}
+        if let Some(received) = subscriber.read(Duration::from_millis(10)).unwrap() {
+            assert_eq!(received.payload(), payload);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "librist subscriber through the Rust reflector"
+        );
+    }
+}
+
+#[test]
+fn srp_psk_rust_reflector_delivers_between_distinct_librist_callers() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let secret = "shared-reflector-media-key";
+    let mut credentials = SrpCredentialStore::new();
+    credentials
+        .stage_password("publisher", b"publishing-password")
+        .unwrap();
+    credentials
+        .stage_password("subscriber", b"receiving-password")
+        .unwrap();
+    let reflector = rist::pure::Receiver::builder(rist::pure::Profile::Main)
+        .local_addr(loopback_any())
+        .reflector(true)
+        .psk(128, secret)
+        .srp_store(credentials)
+        .bind()
+        .unwrap();
+    let rist::pure::Receiver::Main(mut reflector) = reflector else {
+        unreachable!("selected the Main profile");
+    };
+    let relay = reflector.local_addr().unwrap();
+    let caller_url = |username, password| {
+        format!("rist://{relay}?buffer=100&aes-type=128&secret={secret}&username={username}&password={password}")
+    };
+    let mut subscriber = rist::Receiver::new(rist::Profile::Main).unwrap();
+    subscriber
+        .add_peer(&caller_url("subscriber", "receiving-password"))
+        .unwrap();
+    subscriber.start().unwrap();
+    let mut publisher = rist::Sender::new(rist::Profile::Main).unwrap();
+    publisher
+        .add_peer(&caller_url("publisher", "publishing-password"))
+        .unwrap();
+    publisher.start().unwrap();
+
+    let payload = mpegts_payload_7("LIBRIST SRP THROUGH RUST REFLECTOR");
+    let mut buf = [0u8; 10_000];
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        publisher.send(&payload).unwrap();
+        for _ in 0..64 {
+            match reflector.try_recv_event(&mut buf) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        if let Some(received) = subscriber.read(Duration::from_millis(10)).unwrap() {
+            assert_eq!(received.payload(), payload);
+            assert_eq!(reflector.peer_count(), 2);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SRP-authenticated librist reflector delivery"
+        );
+    }
+}
+
 /// Binds an even/odd UDP pair on loopback (Simple profile RTP + RTCP).
 fn bind_udp_pair() -> (UdpSocket, UdpSocket) {
     for _ in 0..16 {
@@ -189,6 +481,187 @@ fn bind_udp_pair() -> (UdpSocket, UdpSocket) {
         }
     }
     panic!("no even UDP port pair");
+}
+
+#[test]
+fn librist_simple_weighted_paths_recover_on_rust_receive_bond() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    const FLOW: u32 = 0x1122_3344;
+    const PACKETS: u8 = 24;
+    const DROP: u8 = 8;
+    let mut receiver =
+        SimpleMioReceiver::bind(loopback_any(), FLOW, "bond", NackMode::Range).unwrap();
+    let receiver_rtp = receiver.local_addr().unwrap();
+    let receiver_rtcp = receiver.rtcp_local_addr().unwrap();
+    let mut sender = rist::Sender::with_flow_id(rist::Profile::Simple, FLOW).unwrap();
+    let paths = [10, 1].map(|priority| {
+        let (c_rtp, c_rtcp) = bind_udp_pair();
+        let (rust_rtp, rust_rtcp) = bind_udp_pair();
+        let port = c_rtp.local_addr().unwrap().port();
+        sender
+            .add_peer(&format!("rist://127.0.0.1:{port}?weight=1&buffer=350"))
+            .unwrap();
+        receiver
+            .add_bonded_peer(rust_rtp.local_addr().unwrap(), priority)
+            .unwrap();
+        (c_rtp, c_rtcp, rust_rtp, rust_rtcp)
+    });
+    sender.start().unwrap();
+
+    let mut c_control_address = [None; 2];
+    let mut seen_media = [false; 2];
+    let mut requested_loss = [false; 2];
+    let mut dropped = None;
+    let mut received = HashSet::new();
+    let mut repaired = false;
+    let mut drive = || {
+        let mut buf = [0; 1500];
+        for (index, (c_rtp, c_rtcp, rust_rtp, rust_rtcp)) in paths.iter().enumerate() {
+            while let Ok((len, _from)) = c_rtp.recv_from(&mut buf) {
+                let packet = RtpPacket::decode(&buf[..len]).unwrap();
+                seen_media[index] = true;
+                if packet.payload[0] == DROP && dropped.is_none() {
+                    dropped = Some(u32::from(packet.header.sequence_number));
+                    continue;
+                }
+                rust_rtp.send_to(&buf[..len], receiver_rtp).unwrap();
+            }
+            while let Ok((len, from)) = c_rtcp.recv_from(&mut buf) {
+                c_control_address[index] = Some(from);
+                rust_rtcp.send_to(&buf[..len], receiver_rtcp).unwrap();
+            }
+            while let Ok((len, _from)) = rust_rtcp.recv_from(&mut buf) {
+                if let Some(sequence) = dropped {
+                    requested_loss[index] |= decode_nacks_from_compound(&buf[..len])
+                        .unwrap()
+                        .contains(&sequence);
+                }
+                if let Some(target) = c_control_address[index] {
+                    c_rtcp.send_to(&buf[..len], target).unwrap();
+                }
+            }
+        }
+        while let Some((_from, payload)) = receiver.try_recv_payload(&mut buf).unwrap() {
+            repaired |= payload.payload[0] == DROP && payload.recovered;
+            if payload.payload[0] < PACKETS {
+                received.insert(payload.payload[0]);
+            }
+        }
+        while receiver
+            .try_recv_rtcp_and_respond(&mut buf)
+            .unwrap()
+            .is_some()
+        {}
+        receiver
+            .poll_rtcp_and_send(Instant::now(), ntp_now())
+            .unwrap();
+        (
+            received.len(),
+            requested_loss,
+            c_control_address,
+            dropped,
+            receiver.bonded_flow_stats(FLOW),
+            receiver.missing_sequences(),
+            seen_media,
+            (0..PACKETS)
+                .filter(|packet| !received.contains(packet))
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let warmup = Instant::now() + Duration::from_secs(2);
+    loop {
+        sender.send(&[255; 1316]).unwrap();
+        thread::sleep(Duration::from_millis(5));
+        if drive().6 == [true, true] {
+            break;
+        }
+        assert!(
+            Instant::now() < warmup,
+            "weighted librist paths did not warm up"
+        );
+    }
+    for index in 0..PACKETS {
+        sender.send(&[index; 1316]).unwrap();
+        thread::sleep(Duration::from_millis(4));
+        drive();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (count, requests, senders, dropped, stats, missing, _, undelivered) = drive();
+        if count == usize::from(PACKETS) {
+            break;
+        }
+        assert!(Instant::now() < deadline,
+            "Simple bond delivered {count}/{PACKETS}; requested {requests:?}, control senders {senders:?}, dropped {dropped:?}, missing {missing:?}, undelivered {undelivered:?}, {stats:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(seen_media, [true, true]);
+    assert_eq!(requested_loss, [true, false]);
+    assert!(repaired, "C sender did not repair the dropped media");
+    let stats = receiver.bonded_flow_stats(FLOW).unwrap();
+    assert!(stats.received_packets - stats.duplicate_packets >= u64::from(PACKETS) + 2);
+}
+
+#[test]
+fn librist_simple_weighted_sender_discovers_rust_bonded_listener_pairs() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let flow = 0x1122_3344;
+    let mut receiver =
+        SimpleMioReceiver::bind(loopback_any(), flow, "rust", NackMode::Range).unwrap();
+    let first = receiver.local_addr().unwrap();
+    let second = receiver.add_bonded_listener(loopback_any(), 1).unwrap();
+    let mut sender = rist::Sender::with_flow_id(rist::Profile::Simple, flow).unwrap();
+    for target in [first, second] {
+        sender
+            .add_peer(&format!("rist://{target}?weight=1&buffer=100"))
+            .unwrap();
+    }
+    sender.start().unwrap();
+
+    let payload = mpegts_payload_7("LIBRIST SIMPLE DISCOVERY");
+    let mut remotes = HashSet::new();
+    let mut buf = [0; 1500];
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        sender.send(&payload).unwrap();
+        while let Some(event) = receiver.try_recv_event(&mut buf).unwrap() {
+            if let rist_mio::SimpleReceiverEvent::Payload {
+                from,
+                payload: received,
+            } = event
+            {
+                assert_eq!(received.payload, payload);
+                remotes.insert(from);
+            }
+        }
+        receiver
+            .poll_rtcp_and_send(Instant::now(), ntp_now())
+            .unwrap();
+        if [first, second].into_iter().all(|local| {
+            remotes.iter().any(|&remote| {
+                receiver
+                    .bonded_listener_peer_stats(local, remote)
+                    .unwrap()
+                    .is_some_and(|stats| stats.received_packets > 1 && stats.rtt_micros.is_some())
+            })
+        }) {
+            let shared = receiver.bonded_flow_stats(flow).unwrap();
+            assert!(shared.received_packets >= 4);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "librist did not exchange media and RTT feedback on both listener pairs: {remotes:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// P9 as the product runs it: a bound `SimpleMioReceiver` that only calls
@@ -383,6 +856,93 @@ fn librist_simple_sender_to_pure_rust_ipv6_receiver() {
     }
 }
 
+fn librist_simple_ipv6_hostname_listener() -> Option<(rist::Receiver, SocketAddr)> {
+    // Pinned librist reparses the URL to create the adjacent RTCP listener.
+    // A hostname survives that path and the numeric sender address below
+    // requires the listener to actually bind IPv6.
+    let hostname = ["localhost", "ip6-localhost", "ip6-loopback"]
+        .into_iter()
+        .find(|hostname| {
+            (*hostname, 0)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addresses| addresses.next())
+                .is_some_and(|address| address.ip() == Ipv6Addr::LOCALHOST)
+        });
+    let Some(hostname) = hostname else {
+        eprintln!("no loopback hostname resolves to IPv6 first on this host");
+        return None;
+    };
+    let mut address = ipv6_loopback_any();
+    address.set_port(next_even_ipv6_test_port_pair());
+    let mut receiver = rist::Receiver::new(rist::Profile::Simple).unwrap();
+    receiver
+        .add_peer(&format!("rist://@{hostname}:{}?buffer=120", address.port()))
+        .unwrap();
+    receiver.start().unwrap();
+    eprintln!("Simple receiver listening at {hostname} for IPv6 sender on {address}");
+    Some((receiver, address))
+}
+
+fn verify_simple_ipv6_delivery(
+    receiver: &mut rist::Receiver,
+    marker: &str,
+    mut send: impl FnMut(&[u8]),
+) {
+    let payload = mpegts_payload_7(marker);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        send(&payload);
+        if let Some(block) = receiver.read(Duration::from_millis(20)).unwrap() {
+            assert_eq!(block.payload(), payload);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no Simple IPv6 payload through hostname listener"
+        );
+    }
+}
+
+#[test]
+fn librist_simple_ipv6_sender_to_librist_hostname_listener() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let Some((mut receiver, address)) = librist_simple_ipv6_hostname_listener() else {
+        return;
+    };
+    let mut sender = rist::Sender::new(rist::Profile::Simple).unwrap();
+    sender
+        .add_peer(&format!("rist://{address}?buffer=120"))
+        .unwrap();
+    sender.start().unwrap();
+    verify_simple_ipv6_delivery(&mut receiver, "LIBRIST SIMPLE IPV6 TO LIBRIST", |payload| {
+        sender.send(payload).unwrap();
+    });
+}
+
+#[test]
+fn pure_rust_simple_ipv6_sender_to_librist_hostname_listener() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let Some((mut receiver, address)) = librist_simple_ipv6_hostname_listener() else {
+        return;
+    };
+    let flow_id = 0x1122_3344;
+    let mut sender = SimpleMioSender::connect(ipv6_loopback_any(), address, flow_id, 64).unwrap();
+    let report = simple_rtcp_probe(flow_id);
+    verify_simple_ipv6_delivery(&mut receiver, "RUST SIMPLE IPV6 TO LIBRIST", |payload| {
+        sender.send_rtcp(&report).unwrap();
+        sender
+            .send_payload(payload, ntp_now(), Instant::now())
+            .unwrap();
+    });
+}
+
 #[test]
 fn pure_rust_main_sender_to_librist_receiver() {
     if !interop_enabled() {
@@ -567,6 +1127,58 @@ fn librist_main_sender_to_pure_rust_receiver() {
         assert!(
             Instant::now() < deadline,
             "timed out waiting for pure Rust Main receiver"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn librist_main_sender_drives_native_realtime_playout() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let mut receiver = rist::pure::Receiver::bind_url(
+        rist::pure::Profile::Main,
+        "rist://@127.0.0.1:0?timing-mode=rtc&buffer=400",
+    )
+    .unwrap()
+    .into_ordered(128, Duration::ZERO);
+    let address = receiver.receiver().local_addr().unwrap();
+    let mut sender = rist::Sender::new(rist::Profile::Main).unwrap();
+    sender.add_peer(&format!("rist://{address}")).unwrap();
+    sender.start().unwrap();
+
+    let payload = mpegts_payload_7("LIBRIST RTC CLOCK");
+    let mut buffer = [0; 1500];
+    let timeout = Instant::now() + Duration::from_secs(4);
+    let mut next_send = Instant::now();
+    let mut first_due = None;
+    loop {
+        let now = Instant::now();
+        if now >= next_send {
+            sender.send(&payload).unwrap();
+            next_send = now + Duration::from_millis(10);
+        }
+        if let Some(received) = receiver.recv(&mut buffer).unwrap() {
+            assert_eq!(received.payload, payload);
+            assert!(Instant::now() >= first_due.expect("output had an RTC deadline"));
+            return;
+        }
+        if let Some(due) = receiver
+            .next_output_deadline()
+            .filter(|_| first_due.is_none())
+        {
+            let hold = due.saturating_duration_since(now);
+            assert!(
+                (Duration::from_millis(200)..Duration::from_millis(550)).contains(&hold),
+                "unexpected realtime hold {hold:?}"
+            );
+            first_due = Some(due);
+        }
+        assert!(
+            now < timeout,
+            "no media scheduled from the librist sender report"
         );
         thread::sleep(Duration::from_millis(1));
     }
@@ -1245,6 +1857,159 @@ fn librist_main_sender_to_pure_rust_ipv6_receiver() {
             "timed out waiting for the pure Rust Main IPv6 receiver"
         );
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn librist_main_callers_receive_from_native_weighted_listeners() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let local = loopback_any();
+    let mut sender = rist_mio::MainMioMultiSender::bind(local, 0x1122_3344, 64).unwrap();
+    let endpoints = [
+        sender.add_listener(local, 1).unwrap(),
+        sender.add_listener(local, 1).unwrap(),
+    ];
+    let receivers = [0, 0, 1].map(|listener| {
+        let mut receiver = rist::Receiver::new(rist::Profile::Main).unwrap();
+        receiver
+            .add_peer(&format!("rist://{}?buffer=100", endpoints[listener]))
+            .unwrap();
+        receiver.start().unwrap();
+        receiver
+    });
+    let mut feedback = [0; 1500];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sender.peers().len() < receivers.len() {
+        sender
+            .service(Instant::now(), ntp_now(), &mut feedback)
+            .unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "librist callers were not discovered"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let payload = mpegts_payload_7("C CALLER NATIVE WEIGHTED LISTENER");
+    for _ in 0..30 {
+        sender
+            .send_payload_with(&payload, ntp_now(), Instant::now(), |_, _, _, _| {})
+            .unwrap();
+        sender
+            .service(Instant::now(), ntp_now(), &mut feedback)
+            .unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    for receiver in receivers {
+        let data = receiver
+            .read(Duration::from_secs(2))
+            .unwrap()
+            .expect("each C caller receives its listener's data");
+        assert_eq!(data.payload(), payload);
+    }
+}
+
+#[test]
+fn librist_main_srp_callers_receive_from_weighted_listeners_with_distinct_keys() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let first = next_even_test_port_pair();
+    let second = loop {
+        let port = next_even_test_port_pair();
+        if port != first {
+            break port;
+        }
+    };
+    let endpoints = [first, second].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    let credentials = [
+        ("first-viewer", "first-password", "first-psk", 128),
+        ("second-viewer", "second-password", "second-psk", 256),
+    ];
+    let mut builder = rist::pure::MultiSender::builder(rist::pure::Profile::Main);
+    for (index, (user, password, secret, aes)) in credentials.into_iter().enumerate() {
+        builder = builder.listener_url(&format!(
+            "rist://@{}?weight={}&secret={secret}&aes-type={aes}&username={user}&password={password}",
+            endpoints[index], index + 1,
+        )).unwrap();
+    }
+    let rist::pure::MultiSender::Main(mut sender) = builder.connect().unwrap() else {
+        panic!("expected a Main sender");
+    };
+
+    let mut candidate = MainMioReceiver::connect(
+        loopback_any(),
+        endpoints[0],
+        0x1122_3344,
+        "candidate",
+        NackMode::Range,
+    )
+    .unwrap();
+    candidate.set_tx_key(PskKey::new(128, b"first-psk").unwrap());
+    candidate.send_feedback().unwrap();
+    candidate.enable_srp_client("first-viewer", b"first-password");
+    candidate.start_srp_authentication().unwrap();
+    let mut feedback = [0; 1500];
+    sender
+        .service(Instant::now(), ntp_now(), &mut feedback)
+        .unwrap();
+    assert!(
+        sender.peers().is_empty(),
+        "only an SRP proof admits a listener child"
+    );
+
+    let receivers = std::array::from_fn::<_, 2, _>(|index| {
+        let (user, password, secret, aes) = credentials[index];
+        let mut receiver = rist::Receiver::new(rist::Profile::Main).unwrap();
+        receiver.add_peer(&format!(
+            "rist://{}?secret={secret}&aes-type={aes}&username={user}&password={password}&buffer=100",
+            endpoints[index],
+        )).unwrap();
+        receiver.start().unwrap();
+        receiver
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sender.peers().len() < receivers.len() {
+        sender
+            .service(Instant::now(), ntp_now(), &mut feedback)
+            .unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "librist callers did not authenticate"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(sender.peers().len(), receivers.len());
+    assert!(sender.srp_authenticated());
+
+    let mut selected = [0; 2];
+    let payload = mpegts_payload_7("C SRP CALLER NATIVE WEIGHTED LISTENER");
+    for _ in 0..30 {
+        let sent = sender
+            .send_payload(&payload, ntp_now(), Instant::now())
+            .unwrap();
+        assert_eq!(sent.peers.len(), 1);
+        let endpoint = sender.peer_local_addr(sent.peers[0]).unwrap().unwrap();
+        let index = endpoints
+            .iter()
+            .position(|address| *address == endpoint)
+            .unwrap();
+        selected[index] += 1;
+        sender
+            .service(Instant::now(), ntp_now(), &mut feedback)
+            .unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(selected, [10, 20]);
+    for receiver in receivers {
+        let data = receiver
+            .read(Duration::from_secs(2))
+            .unwrap()
+            .expect("SRP caller receives its listener's AES media");
+        assert_eq!(data.payload(), payload);
     }
 }
 
@@ -1995,7 +2760,7 @@ fn drive_main_srp_client(sender: &mut MainMioSender) {
     let mut buf = [0; 1500];
     let deadline = Instant::now() + Duration::from_secs(5);
     while !sender.srp_authenticated() {
-        sender.try_recv_eapol_and_respond(&mut buf).unwrap();
+        read_c_srp_startup(sender.try_recv_eapol_and_respond(&mut buf));
         assert!(
             Instant::now() < deadline,
             "timed out waiting for pure Rust SRP client"
@@ -2008,7 +2773,7 @@ fn drive_main_sender_srp_authenticator(sender: &mut MainMioSender) {
     let mut buf = [0u8; 2048];
     let deadline = Instant::now() + Duration::from_secs(5);
     while !sender.srp_authenticated() {
-        sender.try_recv_event(&mut buf).unwrap();
+        read_c_srp_startup(sender.try_recv_event(&mut buf));
         assert!(
             Instant::now() < deadline,
             "timed out waiting for the pure Rust sender SRP authenticator"
@@ -2021,7 +2786,7 @@ fn drive_main_receiver_srp_client(receiver: &mut MainMioReceiver) {
     let mut buf = [0u8; 2048];
     let deadline = Instant::now() + Duration::from_secs(5);
     while !receiver.srp_authenticated() {
-        receiver.try_recv_event(&mut buf).unwrap();
+        read_c_srp_startup(receiver.try_recv_event(&mut buf));
         assert!(
             Instant::now() < deadline,
             "timed out waiting for the pure Rust receiver SRP client"
@@ -2034,12 +2799,28 @@ fn drive_main_srp_authenticator(receiver: &mut MainMioReceiver) {
     let mut buf = [0; 1500];
     let deadline = Instant::now() + Duration::from_secs(5);
     while !receiver.srp_authenticated() {
-        receiver.try_recv_eapol_and_respond(&mut buf).unwrap();
+        read_c_srp_startup(receiver.try_recv_eapol_and_respond(&mut buf));
         assert!(
             Instant::now() < deadline,
             "timed out waiting for pure Rust SRP authenticator"
         );
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn read_c_srp_startup<T>(result: std::io::Result<Option<T>>) {
+    if let Err(error) = result {
+        // A librist startup datagram can be clear before its key is active.
+        // The Rust peer rejects it and continues processing the EAP exchange.
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<rist_core::Error>()),
+                Some(rist_core::Error::ClearPacketWithPsk)
+            ),
+            "unexpected librist SRP startup error: {error:?}"
+        );
     }
 }
 
@@ -2061,4 +2842,356 @@ fn mpegts_payload_7(label: &str) -> [u8; 1316] {
         chunk.copy_from_slice(&packet);
     }
     payload
+}
+
+#[test]
+fn native_advanced_multi_sender_negotiates_c_caller_and_listener_paths() {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let c_port = next_even_test_port_pair();
+    let mut c_listener = rist::Receiver::new(rist::Profile::Advanced).unwrap();
+    c_listener.add_peer(&format!("rist://@127.0.0.1:{c_port}?secret=native-primary&aes-type=128&buffer=100&keepalive-interval=100")).unwrap();
+    c_listener.start().unwrap();
+
+    let r_port = next_even_test_port_pair();
+    let rist::pure::MultiSender::Main(mut sender) = rist::pure::MultiSender::builder(rist::pure::Profile::Advanced)
+        .peer_url(&format!("rist://127.0.0.1:{c_port}?secret=native-primary&aes-type=128&weight=0&compression=1&keepalive-interval=100"))
+        .unwrap()
+        .listener_url(&format!("rist://@127.0.0.1:{r_port}?secret=native-secondary&aes-type=256&weight=0&keepalive-interval=100"))
+        .unwrap()
+        .connect()
+        .unwrap() else { panic!("an Advanced multipath sender uses the Main-compatible transport"); };
+    let mut c_caller = rist::Receiver::new(rist::Profile::Advanced).unwrap();
+    c_caller.add_peer(&format!("rist://127.0.0.1:{r_port}?secret=native-secondary&aes-type=256&buffer=100&keepalive-interval=100")).unwrap();
+    c_caller.start().unwrap();
+
+    let mut events = [0; 1500];
+    let probe = mpegts_payload_7("ADVANCED MULTIPATH NEGOTIATION");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sender.peers().len() != 2
+        || sender.peer_uses_advanced(0) != Some(true)
+        || sender.peer_uses_advanced(1) != Some(true)
+    {
+        sender
+            .service(Instant::now(), ntp_now(), &mut events)
+            .unwrap();
+        sender
+            .send_payload_with(&probe, ntp_now(), Instant::now(), |_, _, _, _| {})
+            .unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "both C peers did not negotiate Direct, peers={:?}",
+            sender.peers()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let payload = mpegts_payload_7("ADVANCED MULTIPATH BOTH LEGS");
+    for _ in 0..20 {
+        let sent = sender
+            .send_payload(&payload, ntp_now(), Instant::now())
+            .unwrap();
+        assert_eq!(sent.peers.len(), 2);
+        assert_eq!(
+            sent.peer_packets[0].packet.rtp_sequence,
+            sent.peer_packets[1].packet.rtp_sequence
+        );
+        for peer in sent.peer_packets {
+            let packet = rist_core::advanced::AdvancedPacket::decode(&peer.packet.bytes).unwrap();
+            assert!(matches!(
+                packet.header.psk,
+                rist_core::advanced::AdvancedPsk::AesCtr { .. }
+            ));
+        }
+        sender
+            .service(Instant::now(), ntp_now(), &mut events)
+            .unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sender.set_peer_weight(0, 1));
+    assert!(sender.set_peer_weight(1, 2));
+    let mut selections = [0; 2];
+    for _ in 0..30 {
+        let sent = sender
+            .send_payload(&payload, ntp_now(), Instant::now())
+            .unwrap();
+        assert_eq!(sent.peers.len(), 1);
+        selections[sent.peers[0]] += 1;
+    }
+    assert_eq!(selections, [10, 20]);
+    for receiver in [c_listener, c_caller] {
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            if receiver
+                .read(Duration::from_millis(50))
+                .unwrap()
+                .is_some_and(|block| block.payload() == payload)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "C receiver failed to decrypt native Direct media"
+            );
+        }
+    }
+}
+
+#[test]
+fn pure_rust_advanced_sender_switches_and_delivers_native_lz4_to_librist() {
+    rust_advanced_sender_to_librist(None);
+}
+
+#[test]
+fn pure_rust_advanced_sender_uses_native_aes_ctr_to_librist() {
+    rust_advanced_sender_to_librist(Some("advanced-interop-key"));
+}
+
+fn rust_advanced_sender_to_librist(secret: Option<&str>) {
+    use rist_core::advanced::{AdvancedCompression, AdvancedPacket, AdvancedPsk};
+
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let port = next_even_test_port_pair();
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let mut receiver = rist::Receiver::new(rist::Profile::Advanced).unwrap();
+    let encryption = secret.map_or(String::new(), |secret| {
+        format!("&secret={secret}&aes-type=128")
+    });
+    receiver
+        .add_peer(&format!("rist://@{addr}?buffer=40{encryption}"))
+        .unwrap();
+    receiver.start().unwrap();
+
+    let mut sender =
+        MainMioSender::connect(loopback_any(), addr.into(), 0x3141_5926, 1024).unwrap();
+    sender.enable_advanced(rist_core::VirtualPorts {
+        src: 1234,
+        dst: 4567,
+    });
+    sender.set_ports(1234, 4567);
+    sender.set_advanced_compression(true);
+    if let Some(secret) = secret {
+        sender.set_tx_key(PskKey::new(128, secret).unwrap());
+    }
+    send_main_session_probe(&mut sender);
+
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut buf = [0; 1500];
+    let fallback = mpegts_payload_7("MAIN BEFORE CAPABILITY");
+    let native = mpegts_payload_7("ADVANCED COMPRESSED");
+    let mut negotiated = false;
+    while Instant::now() < deadline {
+        sender.service(Instant::now(), ntp_now(), &mut buf).unwrap();
+        let wire = sender
+            .send_payload(
+                if negotiated { &native } else { &fallback },
+                ntp_now(),
+                Instant::now(),
+            )
+            .unwrap();
+        if let Ok(packet) = AdvancedPacket::decode(&wire.bytes) {
+            assert_eq!(packet.header.compression, AdvancedCompression::Lz4);
+            assert_eq!(
+                matches!(packet.header.psk, AdvancedPsk::AesCtr { .. }),
+                secret.is_some()
+            );
+            negotiated = true;
+        }
+        if let Some(data) = receiver.read(Duration::from_millis(15)).unwrap() {
+            if data.payload() == native {
+                assert!(negotiated);
+                assert_eq!(data.virtual_source_port(), 1234);
+                assert_eq!(data.virtual_destination_port(), 4567);
+                return;
+            }
+        }
+    }
+    panic!("no native compressed delivery from Rust Advanced sender, negotiated={negotiated}");
+}
+
+#[test]
+fn librist_advanced_sender_delivers_native_lz4_and_flow_attributes_to_rust() {
+    librist_advanced_sender_to_rust(None);
+}
+
+#[test]
+fn librist_advanced_sender_uses_native_aes_ctr_to_rust() {
+    librist_advanced_sender_to_rust(Some("advanced-interop-key"));
+}
+
+#[test]
+fn librist_advanced_sender_installs_authenticated_v4_passphrase_on_rust_receiver() {
+    use rist_core::advanced::AdvancedPsk;
+
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let secret = "librist-advanced-v4";
+    let mut store = SrpCredentialStore::new();
+    store.stage_password("testuser", b"testpassword").unwrap();
+    let mut receiver =
+        MainMioReceiver::bind(loopback_any(), 0x3141_5926, "rust", NackMode::Range).unwrap();
+    receiver.enable_advanced();
+    receiver.set_tx_key(PskKey::new(128, secret).unwrap());
+    // Only the authenticated v4 exchange can correct this receive passphrase.
+    receiver.set_rx_key(PskKey::receiver(128, b"deliberately-wrong").unwrap());
+    receiver.enable_srp_authenticator(store);
+    let address = receiver.local_addr().unwrap();
+    let mut sender = rist::Sender::new(rist::Profile::Advanced).unwrap();
+    sender
+        .add_peer(&format!("rist://{address}?compression=1&buffer=40&secret={secret}&aes-type=128&username=testuser&password=testpassword"))
+        .unwrap();
+    sender.start().unwrap();
+
+    let mut buf = [0; 1500];
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let payload = mpegts_payload_7("ADVANCED V4 PASSPHRASE");
+    let mut delivered = false;
+    while Instant::now() < deadline {
+        sender.send(&payload).unwrap();
+        match receiver.try_recv_event(&mut buf) {
+            Ok(Some(rist_mio::MainReceiverEvent::Payload {
+                from,
+                payload: data,
+            })) => {
+                if let Some(metadata) = receiver.advanced_media_metadata(from) {
+                    assert!(matches!(metadata.header.psk, AdvancedPsk::AesCtr { .. }));
+                    assert_eq!(data.payload, payload);
+                    delivered = true;
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                // Traffic encrypted before the passphrase was installed.
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+        receiver
+            .poll_all_rtcp_and_send(Instant::now(), ntp_now())
+            .unwrap();
+        receiver
+            .poll_keepalive_all(Instant::now(), GreKeepalive::librist_default([0; 6]))
+            .unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(receiver.srp_authenticated());
+    assert!(
+        delivered,
+        "the v4 passphrase did not decrypt native Advanced media"
+    );
+}
+
+#[test]
+fn rust_advanced_sender_delivers_v4_passphrase_to_librist_receiver() {
+    use rist_core::advanced::{AdvancedPacket, AdvancedPsk};
+    use rist_core::EapSrpAuthenticatorSession;
+
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let initial_secret = "bootstrap-advanced-v4";
+    let mut sender = MainMioSender::listen(loopback_any(), 0x3141_5926, 1024).unwrap();
+    sender.enable_advanced(rist_core::VirtualPorts::default());
+    sender.set_advanced_compression(true);
+    sender.set_tx_key(PskKey::new(128, initial_secret).unwrap());
+    let mut users = SrpCredentialStore::new();
+    users.stage_password("testuser", b"testpassword").unwrap();
+    sender.set_srp_authenticator_session(
+        EapSrpAuthenticatorSession::new(users).with_tx_passphrase(b"native-advanced-v4"),
+    );
+
+    let address = sender.local_addr().unwrap();
+    let mut receiver = rist::Receiver::new(rist::Profile::Advanced).unwrap();
+    receiver
+        .add_peer(&format!("rist://{address}?buffer=40&secret={initial_secret}&aes-type=128&username=testuser&password=testpassword"))
+        .unwrap();
+    receiver.start().unwrap();
+    drive_main_sender_srp_authenticator(&mut sender);
+    assert!(sender.srp_authenticated());
+
+    let mut buf = [0; 1500];
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let fallback = mpegts_payload_7("MAIN BEFORE CAPABILITY");
+    let native = mpegts_payload_7("NATIVE V4 PASSPHRASE");
+    let mut upgraded = false;
+    while Instant::now() < deadline {
+        sender.service(Instant::now(), ntp_now(), &mut buf).unwrap();
+        let wire = sender
+            .send_payload(
+                if upgraded { &native } else { &fallback },
+                ntp_now(),
+                Instant::now(),
+            )
+            .unwrap();
+        if let Ok(packet) = AdvancedPacket::decode(&wire.bytes) {
+            assert!(matches!(packet.header.psk, AdvancedPsk::AesCtr { .. }));
+            upgraded = true;
+        }
+        if let Some(data) = receiver.read(Duration::from_millis(15)).unwrap() {
+            if data.payload() == native {
+                assert!(upgraded);
+                return;
+            }
+        }
+    }
+    panic!("librist did not receive native Advanced media under the new passphrase, upgraded={upgraded}");
+}
+
+fn librist_advanced_sender_to_rust(secret: Option<&str>) {
+    if !interop_enabled() {
+        return;
+    }
+    let _guard = lock_interop();
+    let mut receiver =
+        MainMioReceiver::bind(loopback_any(), 0x3141_5926, "rust", NackMode::Range).unwrap();
+    receiver.enable_advanced();
+    if let Some(secret) = secret {
+        receiver.set_rx_key(PskKey::receiver(128, secret).unwrap());
+    }
+    let addr = receiver.local_addr().unwrap();
+    let mut sender = rist::Sender::new(rist::Profile::Advanced).unwrap();
+    let encryption = secret.map_or(String::new(), |secret| {
+        format!("&secret={secret}&aes-type=128")
+    });
+    sender
+        .add_peer(&format!(
+            "rist://{addr}?compression=1&buffer=40{encryption}"
+        ))
+        .unwrap();
+    sender.start().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let payload = mpegts_payload_7("LIBRIST ADVANCED COMPRESSED");
+    let mut buf = [0; 1500];
+    while Instant::now() < deadline {
+        sender.send(&payload).unwrap();
+        if let Some(rist_mio::MainReceiverEvent::Payload {
+            from,
+            payload: data,
+        }) = receiver.try_recv_event(&mut buf).unwrap()
+        {
+            assert_eq!(data.payload, payload);
+            if let Some(attrs) = receiver.advanced_flow_attributes(from) {
+                assert!(std::str::from_utf8(attrs)
+                    .unwrap()
+                    .contains("\"profile\":\"advanced\""));
+                return;
+            }
+        }
+        receiver
+            .poll_all_rtcp_and_send(Instant::now(), ntp_now())
+            .unwrap();
+        receiver
+            .poll_keepalive_all(Instant::now(), GreKeepalive::librist_default([0; 6]))
+            .unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("did not receive native Advanced flow attributes from librist");
 }
