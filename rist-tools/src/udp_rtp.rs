@@ -44,7 +44,7 @@ pub fn decode_ingress<'a>(
             packet.sequence = Some(rtp.header.sequence_number);
         }
         if strip_rtp {
-            packet.payload = strip_padding(rtp)?;
+            packet.payload = rtp.payload;
         }
     }
     if ipv4_mux {
@@ -67,17 +67,6 @@ pub fn ingress_source_port(endpoint: &UdpEndpoint) -> Option<u16> {
         }
         _ => None,
     }
-}
-
-fn strip_padding(packet: RtpPacket<'_>) -> io::Result<&[u8]> {
-    if !packet.header.padding {
-        return Ok(packet.payload);
-    }
-    let padding = packet.payload.last().copied().map_or(0, usize::from);
-    if padding == 0 || padding > packet.payload.len() {
-        return Err(invalid_packet("invalid RTP padding length"));
-    }
-    Ok(&packet.payload[..packet.payload.len() - padding])
 }
 
 /// RIST block metadata used by one UDP output.
