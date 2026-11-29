@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use aes::{Aes128, Aes192, Aes256};
-use ctr::cipher::{KeyIvInit, StreamCipher};
+use ctr::cipher::{InnerIvInit, KeyInit, StreamCipher};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
 use std::fmt;
@@ -48,10 +48,6 @@ pub const PSK_UNPROVEN_BAD_DECRYPTION_LIMIT: u8 = 1;
 /// Nonces whose check history a receive key keeps (the current one and
 /// the one before a rotation).
 const TRACKED_NONCES: usize = 2;
-
-type Aes128Ctr = ctr::Ctr128BE<Aes128>;
-type Aes192Ctr = ctr::Ctr128BE<Aes192>;
-type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AesKeySize {
@@ -178,13 +174,66 @@ impl PartialEq for SharedRekeyBudget {
 
 impl Eq for SharedRekeyBudget {}
 
-/// The AES key of one nonce, derived (PBKDF2) on first use: a transmit
-/// copy made for a new session derives nothing until the session sends,
-/// so sessions a flood of forged packets creates cost no derivation of
+/// Expanded AES round-key schedule cached per nonce so every packet avoids
+/// re-running AES key expansion.
+#[derive(Clone)]
+enum ExpandedAesKey {
+    Aes128(Aes128),
+    Aes192(Aes192),
+    Aes256(Aes256),
+}
+
+impl ExpandedAesKey {
+    fn derive(key_size: AesKeySize, password: &[u8], nonce: &[u8; 4]) -> Self {
+        let key_bytes = Zeroizing::new(derive_aes_key(key_size, password, nonce));
+        match key_size {
+            AesKeySize::Aes128 => Self::Aes128(Aes128::new(key_bytes.as_slice().into())),
+            AesKeySize::Aes192 => Self::Aes192(Aes192::new(key_bytes.as_slice().into())),
+            AesKeySize::Aes256 => Self::Aes256(Aes256::new(key_bytes.as_slice().into())),
+        }
+    }
+
+    fn apply_in_place(&self, gre_version: u8, sequence: u32, out: &mut [u8]) {
+        let iv = iv_for_sequence(gre_version, sequence);
+        match self {
+            Self::Aes128(cipher) => {
+                let mut stream = ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(
+                    cipher,
+                    &iv.into(),
+                ));
+                stream.apply_keystream(out);
+            }
+            Self::Aes192(cipher) => {
+                let mut stream = ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(
+                    cipher,
+                    &iv.into(),
+                ));
+                stream.apply_keystream(out);
+            }
+            Self::Aes256(cipher) => {
+                let mut stream = ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(
+                    cipher,
+                    &iv.into(),
+                ));
+                stream.apply_keystream(out);
+            }
+        }
+    }
+
+    fn apply_copy(&self, gre_version: u8, sequence: u32, input: &[u8]) -> Vec<u8> {
+        let mut out = input.to_vec();
+        self.apply_in_place(gre_version, sequence, &mut out);
+        out
+    }
+}
+
+/// The AES key of one nonce, derived (PBKDF2) and expanded on first use: a
+/// transmit copy made for a new session derives nothing until the session
+/// sends, so sessions a flood of forged packets creates cost no derivation of
 /// their own. It is a function of the key size, passphrase and nonce,
 /// which equality already compares, so it never affects equality.
 #[derive(Clone, Default)]
-struct AesKeySlot(Option<Zeroizing<Vec<u8>>>);
+struct AesKeySlot(Option<ExpandedAesKey>);
 
 impl AesKeySlot {
     fn is_derived(&self) -> bool {
@@ -228,7 +277,12 @@ impl PskKey {
         password: impl AsRef<[u8]>,
     ) -> Result<Self> {
         let mut nonce = [0; 4];
-        getrandom::getrandom(&mut nonce).map_err(|_| Error::RandomNonce)?;
+        for _ in 0..8 {
+            getrandom::getrandom(&mut nonce).map_err(|_| Error::RandomNonce)?;
+            if nonce != [0; 4] {
+                break;
+            }
+        }
         Self::from_nonce(key_size_bits, key_rotation, password, nonce)
     }
 
@@ -410,15 +464,37 @@ impl PskKey {
         {
             Some(index) => index,
             None => {
-                // Newest first: the oldest tracked nonce makes room.
-                self.nonce_health.rotate_right(1);
-                self.nonce_health[0] = Some(NonceHealth {
-                    nonce,
-                    proven: false,
-                    failures: 0,
-                    latched: false,
-                });
-                0
+                // Never let an unproven bad nonce from an unknown source evict
+                // the currently active proven nonce from the 2-entry health table.
+                let active_proven_slot = if verdict == DecryptVerdict::Bad && nonce != self.nonce {
+                    self.nonce_health.iter().position(|health| {
+                        health.is_some_and(|health| {
+                            health.nonce == self.nonce && health.proven && !health.latched
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(keep) = active_proven_slot {
+                    let replace = usize::from(keep == 0);
+                    self.nonce_health[replace] = Some(NonceHealth {
+                        nonce,
+                        proven: false,
+                        failures: 0,
+                        latched: false,
+                    });
+                    replace
+                } else {
+                    // Newest first: the oldest tracked nonce makes room.
+                    self.nonce_health.rotate_right(1);
+                    self.nonce_health[0] = Some(NonceHealth {
+                        nonce,
+                        proven: false,
+                        failures: 0,
+                        latched: false,
+                    });
+                    0
+                }
             }
         };
         let health = self.nonce_health[index]
@@ -515,6 +591,36 @@ impl PskKey {
             .any(|health| health.proven && !health.latched)
     }
 
+    fn charge_receive_rekey(&mut self) -> Result<()> {
+        let now = Instant::now();
+        if now.duration_since(self.rekey_window_start) >= Duration::from_secs(1) {
+            self.rekey_window_start = now;
+            self.rekeys_in_window = 0;
+        }
+        if self.rekeys_in_window >= MAX_RECEIVE_REKEYS_PER_SECOND
+            || (!self.current_nonce_proven() && !self.shared_rekeys.take(now))
+        {
+            return Err(Error::PskRekeyRateLimited);
+        }
+        self.rekeys_in_window += 1;
+        Ok(())
+    }
+
+    fn install_receive_nonce(&mut self, nonce: [u8; 4], key: ExpandedAesKey) {
+        if self.nonce != nonce {
+            let keep_previous = self.nonce != [0; 4] && self.aes_key.is_derived();
+            self.previous_nonce = keep_previous.then_some(self.nonce);
+            self.previous_aes_key = if keep_previous {
+                std::mem::take(&mut self.aes_key)
+            } else {
+                AesKeySlot::default()
+            };
+        }
+        self.nonce = nonce;
+        self.aes_key = AesKeySlot(Some(key));
+        self.used_times = 0;
+    }
+
     /// Makes `nonce` the receive nonce, deriving its AES key. Every change
     /// counts against this copy's [`MAX_RECEIVE_REKEYS_PER_SECOND`]; while
     /// the current nonce is not proven by a validated packet
@@ -527,43 +633,19 @@ impl PskKey {
         // A nonce whose key is not derived yet (a copy that has not used
         // it) costs a derivation like any change, so it is counted as one.
         if self.nonce != nonce || !self.aes_key.is_derived() {
-            let now = Instant::now();
-            if now.duration_since(self.rekey_window_start) >= Duration::from_secs(1) {
-                self.rekey_window_start = now;
-                self.rekeys_in_window = 0;
-            }
-            if self.rekeys_in_window >= MAX_RECEIVE_REKEYS_PER_SECOND
-                || (!self.current_nonce_proven() && !self.shared_rekeys.take(now))
-            {
-                return Err(Error::PskRekeyRateLimited);
-            }
-            self.rekeys_in_window += 1;
-            if self.nonce != nonce {
-                let keep_previous = self.nonce != [0; 4] && self.aes_key.is_derived();
-                self.previous_nonce = keep_previous.then_some(self.nonce);
-                self.previous_aes_key = if keep_previous {
-                    std::mem::take(&mut self.aes_key)
-                } else {
-                    AesKeySlot::default()
-                };
-            }
-            self.nonce = nonce;
-            self.aes_key = AesKeySlot(Some(Zeroizing::new(derive_aes_key(
-                self.key_size,
-                &self.password,
-                &self.nonce,
-            ))));
-            self.used_times = 0;
+            self.charge_receive_rekey()?;
+            let key = ExpandedAesKey::derive(self.key_size, &self.password, &nonce);
+            self.install_receive_nonce(nonce, key);
         }
         Ok(())
     }
 
-    /// The AES key of the current nonce, derived now if it has not been.
-    fn current_aes_key(&mut self) -> &[u8] {
+    /// The expanded AES key of the current nonce, derived now if it has not been.
+    fn current_aes_key(&mut self) -> &ExpandedAesKey {
         let (key_size, password, nonce) = (self.key_size, &self.password, &self.nonce);
         self.aes_key
             .0
-            .get_or_insert_with(|| Zeroizing::new(derive_aes_key(key_size, password, nonce)))
+            .get_or_insert_with(|| ExpandedAesKey::derive(key_size, password, nonce))
     }
 
     /// Whether the AES key of the current nonce has been derived.
@@ -590,24 +672,65 @@ impl PskKey {
                 .0
                 .as_ref()
                 .ok_or(Error::InvalidPskNonce)?;
-            return Ok(crypt_with_key(
-                self.key_size,
-                key,
-                gre_version,
-                sequence,
-                input,
-            ));
+            return Ok(key.apply_copy(gre_version, sequence, input));
         }
         self.set_nonce(nonce)?;
         // A receive key follows the sender's nonce: it never rotates its own.
-        let key_size = self.key_size;
-        Ok(crypt_with_key(
-            key_size,
-            self.current_aes_key(),
-            gre_version,
-            sequence,
-            input,
-        ))
+        Ok(self.current_aes_key().apply_copy(gre_version, sequence, input))
+    }
+
+    /// Decrypts `input` under `nonce` and checks the plaintext with `check`
+    /// before promoting an unknown `nonce` into the active receive slot.
+    ///
+    /// Unknown nonces that fail `check` (or are ignored) are latched/recorded
+    /// without evicting the active or previous nonce's derived AES key.
+    pub fn decrypt_checked_with<F>(
+        &mut self,
+        nonce: [u8; 4],
+        gre_version: u8,
+        sequence: u32,
+        input: &[u8],
+        check: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnOnce(&[u8]) -> DecryptVerdict,
+    {
+        if nonce == [0; 4] {
+            self.note_rejected();
+            return Err(Error::InvalidPskNonce);
+        }
+        self.refuse_latched(nonce)?;
+        let (out, candidate) = if self.previous_nonce == Some(nonce) {
+            let key = self
+                .previous_aes_key
+                .0
+                .as_ref()
+                .ok_or(Error::InvalidPskNonce)?;
+            (key.apply_copy(gre_version, sequence, input), None)
+        } else if self.nonce == nonce && self.aes_key.is_derived() {
+            let key = self.aes_key.0.as_ref().ok_or(Error::InvalidPskNonce)?;
+            (key.apply_copy(gre_version, sequence, input), None)
+        } else {
+            if let Err(error) = self.charge_receive_rekey() {
+                self.note_rejected();
+                return Err(error);
+            }
+            let key = ExpandedAesKey::derive(self.key_size, &self.password, &nonce);
+            let out = key.apply_copy(gre_version, sequence, input);
+            (out, Some(key))
+        };
+        let verdict = check(&out);
+        self.record_verdict(nonce, verdict);
+        match verdict {
+            DecryptVerdict::Strong | DecryptVerdict::Weak => {
+                if let Some(key) = candidate {
+                    self.install_receive_nonce(nonce, key);
+                }
+                Ok(out)
+            }
+            DecryptVerdict::Ignore => Err(Error::PskPacketIgnored),
+            DecryptVerdict::Bad => Err(Error::PskCheckFailed),
+        }
     }
 
     /// Packets this key encrypts under one nonce before it renews it:
@@ -627,14 +750,8 @@ impl PskKey {
             self.used_times = 0;
         }
 
-        let key_size = self.key_size;
-        crypt_in_place(
-            key_size,
-            self.current_aes_key(),
-            gre_version,
-            sequence,
-            bytes,
-        );
+        self.current_aes_key()
+            .apply_in_place(gre_version, sequence, bytes);
         self.used_times += 1;
     }
 
@@ -667,42 +784,6 @@ impl fmt::Debug for PskKey {
             .field("password", &"<redacted>")
             .field("aes_key", &"<redacted>")
             .finish()
-    }
-}
-
-fn crypt_with_key(
-    key_size: AesKeySize,
-    aes_key: &[u8],
-    gre_version: u8,
-    sequence: u32,
-    input: &[u8],
-) -> Vec<u8> {
-    let mut out = input.to_vec();
-    crypt_in_place(key_size, aes_key, gre_version, sequence, &mut out);
-    out
-}
-
-fn crypt_in_place(
-    key_size: AesKeySize,
-    aes_key: &[u8],
-    gre_version: u8,
-    sequence: u32,
-    out: &mut [u8],
-) {
-    let iv = iv_for_sequence(gre_version, sequence);
-    match key_size {
-        AesKeySize::Aes128 => {
-            let mut cipher = Aes128Ctr::new(aes_key.into(), &iv.into());
-            cipher.apply_keystream(out);
-        }
-        AesKeySize::Aes192 => {
-            let mut cipher = Aes192Ctr::new(aes_key.into(), &iv.into());
-            cipher.apply_keystream(out);
-        }
-        AesKeySize::Aes256 => {
-            let mut cipher = Aes256Ctr::new(aes_key.into(), &iv.into());
-            cipher.apply_keystream(out);
-        }
     }
 }
 
@@ -1180,5 +1261,44 @@ mod tests {
             assert_ne!(nonce, base);
             assert!(seen.insert(nonce));
         }
+    }
+
+    #[test]
+    fn forged_bad_nonces_do_not_evict_established_key_or_proven_state() {
+        let active_nonce = [0x11, 0x22, 0x33, 0x44];
+        let mut tx = PskKey::from_nonce(128, 0, b"secret", active_nonce).unwrap();
+        let mut rx = PskKey::receiver(128, b"secret").unwrap();
+        let valid_ct = tx.encrypt(2, 1, b"valid-media");
+        let plain = rx
+            .decrypt_checked_with(active_nonce, 2, 1, &valid_ct, |_| DecryptVerdict::Strong)
+            .unwrap();
+        assert_eq!(plain, b"valid-media");
+        assert_eq!(rx.nonce(), active_nonce);
+        assert!(rx.receive_proven());
+
+        // Exhaust the per-session rekey budget with distinct forged nonces that
+        // all fail payload validation.
+        for forged in 1..=MAX_RECEIVE_REKEYS_PER_SECOND {
+            let bad_nonce = [0xee, 0, 0, forged];
+            let err = rx
+                .decrypt_checked_with(bad_nonce, 2, u32::from(forged), b"junk", |_| {
+                    DecryptVerdict::Bad
+                })
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::PskCheckFailed | Error::PskRekeyRateLimited
+            ));
+        }
+
+        // Active proven nonce and its expanded key must remain intact and
+        // continue decrypting with zero rekeys.
+        assert_eq!(rx.nonce(), active_nonce);
+        assert!(rx.receive_proven());
+        let valid_ct2 = tx.encrypt(2, 2, b"still-alive");
+        let plain2 = rx
+            .decrypt_checked_with(active_nonce, 2, 2, &valid_ct2, |_| DecryptVerdict::Strong)
+            .unwrap();
+        assert_eq!(plain2, b"still-alive");
     }
 }

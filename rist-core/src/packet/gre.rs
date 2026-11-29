@@ -484,7 +484,7 @@ pub enum MainPacket {
 /// the checks of [`check_decrypted`] after decryption.
 pub fn decode_main_packet(input: &[u8], key: Option<&mut PskKey>) -> Result<MainPacket> {
     let (gre, offset) = GreHeader::decode(input)?;
-    if gre.protocol_type == GRE_PROTOCOL_TYPE_EAPOL && (gre.key.is_none() || key.is_some()) {
+    if gre.protocol_type == GRE_PROTOCOL_TYPE_EAPOL {
         // EAPOL is never encrypted; librist reads it past any key field.
         return Ok(MainPacket::Eapol(EapolGrePacket {
             gre,
@@ -552,21 +552,9 @@ fn decrypt_checked(gre: GreHeader, body: &[u8], key: &mut PskKey) -> Result<Vec<
         key.note_rejected();
         return Err(Error::PskCheckFailed);
     }
-    key.refuse_latched(nonce)?;
-    let decrypted = match key.decrypt(nonce, gre.version, sequence, body) {
-        Ok(decrypted) => decrypted,
-        Err(error) => {
-            key.note_rejected();
-            return Err(error);
-        }
-    };
-    let verdict = check_decrypted(gre.protocol_type, &decrypted);
-    key.record_verdict(nonce, verdict);
-    match verdict {
-        DecryptVerdict::Bad => Err(Error::PskCheckFailed),
-        DecryptVerdict::Ignore => Err(Error::PskPacketIgnored),
-        DecryptVerdict::Strong | DecryptVerdict::Weak => Ok(decrypted),
-    }
+    key.decrypt_checked_with(nonce, gre.version, sequence, body, |decrypted| {
+        check_decrypted(gre.protocol_type, decrypted)
+    })
 }
 
 /// The checks RIST Main PSK allows on a decrypted payload. AES-CTR has no
@@ -630,16 +618,18 @@ pub fn check_decrypted(protocol_type: u16, payload: &[u8]) -> DecryptVerdict {
 const RTP_FIXED_HEADER_LEN: usize = 12;
 
 fn check_reduced_body(body: &[u8]) -> DecryptVerdict {
-    if body.len() < ReducedHeader::LEN + RTP_FIXED_HEADER_LEN {
+    if body.len() < ReducedHeader::LEN + 8 {
         return DecryptVerdict::Bad;
     }
     let rtp = &body[ReducedHeader::LEN..];
-    // librist and rist-rs tell RTCP from RTP by payload type 72-77
-    // (200-205 with the marker bit).
-    let checked = if (72..=77).contains(&(rtp[1] & 0x7f)) {
+    // librist and rist-rs tell RTCP from RTP by payload type 72-79
+    // (200-207 with the marker bit).
+    let checked = if (72..=79).contains(&(rtp[1] & 0x7f)) {
         rtcp_compound_is_well_formed(rtp)
-    } else {
+    } else if rtp.len() >= RTP_FIXED_HEADER_LEN {
         rtp_data_header_is_valid(rtp)
+    } else {
+        false
     };
     if checked {
         DecryptVerdict::Strong
