@@ -1,10 +1,10 @@
 [package]
 name = "rist-sys"
-version = "0.1.1"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
-license = "MIT"
-repository = "https://github.com/wavey-ai/rist-rs"
+license.workspace = true
+repository.workspace = true
 description = "Raw FFI bindings to librist"
 links = "rist"
 

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Safe Rust bindings for librist (RIST protocol)"
+description = "Pure Rust RIST protocol implementation and safe librist bindings"
 
 [lib]
 name = "rist"
@@ -17,9 +17,9 @@ tokio = ["dep:tokio"]
 
 [dependencies]
 mio = { version = "1", features = ["os-poll"], optional = true }
-rist-core = { version = "0.1.0", path = "../rist-core", optional = true }
-rist-mio = { version = "0.1.0", path = "../rist-mio", optional = true }
-rist-sys = { version = "0.1.1", path = "../rist-sys" }
+rist-core = { version = "0.2.0", path = "../rist-core", optional = true }
+rist-mio = { version = "0.2.0", path = "../rist-mio", optional = true }
+rist-sys = { version = "0.2.0", path = "../rist-sys" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "macros", "net"], optional = true }
 
