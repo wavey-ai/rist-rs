@@ -637,17 +637,22 @@ impl SrpGroup {
 
     fn new(n: BigUint, g: BigUint) -> Result<Self> {
         let modulus_len = minimal_bytes(&n).len();
+        let one = BigUint::from(1u8);
         if !(MIN_SRP_MODULUS_BYTES..=MAX_SRP_MODULUS_BYTES).contains(&modulus_len)
             || n.is_zero()
-            || (&n & BigUint::from(1u8)).is_zero()
-            || g <= BigUint::from(1u8)
-            || g >= n
+            || (&n & &one).is_zero()
+            || g <= one
+            || g >= &n - &one
             || minimal_bytes(&g).len() > modulus_len
         {
             return Err(Error::InvalidSrpGroup);
         }
+        let n_hex = biguint_hex(&n);
+        if n_hex != SRP_2048_N_HEX && !is_probable_safe_prime(&n) {
+            return Err(Error::InvalidSrpGroup);
+        }
         Ok(Self {
-            n_hex: biguint_hex(&n),
+            n_hex,
             g_hex: biguint_hex(&g),
             n,
             g,
@@ -728,7 +733,7 @@ impl SrpUserRecord {
         use_default_2048_bit_group: bool,
     ) -> Result<Self> {
         let username = username.into();
-        let salt = canonical_srp_bytes(salt.as_ref());
+        let salt = salt.as_ref().to_vec();
         if salt.is_empty() || salt.len() > MAX_SRP_SALT_BYTES {
             return Err(Error::InvalidSrpGroup);
         }
@@ -752,7 +757,7 @@ impl SrpUserRecord {
             &self.salt,
             self.hash_version,
         )?;
-        Ok(verifier == self.verifier)
+        Ok(bool::from(verifier.as_slice().ct_eq(&self.verifier)))
     }
 }
 
@@ -1126,7 +1131,10 @@ impl EapSrpClientSession {
             self.tx_nonce_counter,
         )?;
         let frame = EapolFrame::eap(self.eap_version, &response.into_eap_response(id))?;
-        self.tx_nonce_counter = self.tx_nonce_counter.wrapping_add(1);
+        self.tx_nonce_counter = self
+            .tx_nonce_counter
+            .checked_add(1)
+            .ok_or(Error::InvalidEapPacket)?;
         self.tx_passphrase_publication = Some((id, frame));
         Ok(())
     }
@@ -1143,7 +1151,6 @@ impl EapSrpClientSession {
         frame: &EapolFrame,
         configured_tx: Option<&[u8]>,
     ) -> Result<Option<EapolFrame>> {
-        self.peer_eap_version = self.peer_eap_version.max(frame.version);
         match frame.packet_type {
             EAPOL_TYPE_LOGOFF | EAPOL_TYPE_START => {
                 self.clear_exchange();
@@ -1161,6 +1168,7 @@ impl EapSrpClientSession {
                     }
                 }
                 let response = self.handle_request(frame.version, &packet, configured_tx)?;
+                self.peer_eap_version = self.peer_eap_version.max(frame.version);
                 if let Some(response) = &response {
                     self.last_request = Some((packet, response.clone()));
                 }
@@ -1337,14 +1345,19 @@ impl EapSrpClientSession {
                         true,
                         self.tx_nonce_counter,
                     )?;
-                    self.tx_nonce_counter = self.tx_nonce_counter.wrapping_add(1);
+                    self.tx_nonce_counter = self
+                        .tx_nonce_counter
+                        .checked_add(1)
+                        .ok_or(Error::InvalidEapPacket)?;
                     self.passphrase_response_identifier = Some(identifier);
                     response
                 } else {
                     let passphrase = if self.use_session_key_as_passphrase {
                         SrpPassphrase::UseSessionKey
+                    } else if let Some(tx) = self.tx_passphrase.as_deref().or(configured_tx) {
+                        SrpPassphrase::Passphrase(tx.to_vec())
                     } else {
-                        SrpPassphrase::Passphrase(self.tx_passphrase.clone().unwrap_or_default())
+                        return Ok(None);
                     };
                     passphrase.encode_response(identifier, &key)?
                 }
@@ -1372,6 +1385,7 @@ impl EapSrpClientSession {
     fn clear_exchange(&mut self) {
         self.srp = None;
         self.state = ClientAuthState::Idle;
+        self.peer_eap_version = 0;
         if let Some(passphrase) = &mut self.rx_passphrase {
             passphrase.zeroize();
         }
@@ -1773,9 +1787,12 @@ impl EapSrpAuthenticatorSession {
     ) -> Result<Option<EapolFrame>> {
         let now = clock();
         self.expire_reauthentication(now);
-        self.peer_eap_version = self.peer_eap_version.max(frame.version);
         match frame.packet_type {
-            EAPOL_TYPE_START => self.handle_start_at(now),
+            EAPOL_TYPE_START => {
+                let reply = self.handle_start_at(now)?;
+                self.peer_eap_version = self.peer_eap_version.max(frame.version);
+                Ok(reply)
+            }
             EAPOL_TYPE_LOGOFF => {
                 self.clear_exchange();
                 Ok(None)
@@ -1791,6 +1808,7 @@ impl EapSrpAuthenticatorSession {
                         }
                         let state = self.state;
                         let request = self.handle_response(frame.version, &packet)?;
+                        self.peer_eap_version = self.peer_eap_version.max(frame.version);
                         if state != self.state {
                             // SRP modular arithmetic can take measurable time.
                             // The retry interval starts when the request is ready.
@@ -1815,6 +1833,7 @@ impl EapSrpAuthenticatorSession {
                                     .and_then(SrpAuthenticator::session_key)
                                     .is_some() =>
                         {
+                            self.peer_eap_version = self.peer_eap_version.max(frame.version);
                             self.state = AuthenticatorAuthState::Authenticated;
                             self.reauthentication = None;
                             self.next_generation_check = self
@@ -1860,7 +1879,10 @@ impl EapSrpAuthenticatorSession {
                             self.tx_nonce_counter,
                         )?
                         .into_eap_response(packet.identifier);
-                        self.tx_nonce_counter = self.tx_nonce_counter.wrapping_add(1);
+                        self.tx_nonce_counter = self
+                            .tx_nonce_counter
+                            .checked_add(1)
+                            .ok_or(Error::InvalidEapPacket)?;
                         self.passphrase_response_identifier = Some(packet.identifier);
                         Ok(Some(EapolFrame::eap(self.eap_version, &response)?))
                     }
@@ -2050,6 +2072,7 @@ impl EapSrpAuthenticatorSession {
         self.next_generation_check = None;
         self.reauthentication = None;
         self.state = AuthenticatorAuthState::Idle;
+        self.peer_eap_version = 0;
         if let Some(passphrase) = &mut self.rx_passphrase {
             passphrase.zeroize();
         }
@@ -2123,7 +2146,7 @@ impl SrpClient {
         legacy_pad: bool,
     ) -> Result<Self> {
         hash_version.require_supported()?;
-        let salt = canonical_srp_bytes(salt.as_ref());
+        let salt = salt.as_ref().to_vec();
         if a.is_zero() || salt.is_empty() || salt.len() > MAX_SRP_SALT_BYTES {
             return Err(Error::InvalidSrpGroup);
         }
@@ -2151,7 +2174,11 @@ impl SrpClient {
         username: &str,
         password: impl AsRef<[u8]>,
     ) -> Result<[u8; SRP_SHA256_DIGEST_LENGTH]> {
-        let b_pub = BigUint::from_bytes_be(server_key.as_ref());
+        let server_key = server_key.as_ref();
+        if server_key.is_empty() || server_key.len() > MAX_SRP_MODULUS_BYTES {
+            return Err(Error::InvalidSrpGroup);
+        }
+        let b_pub = BigUint::from_bytes_be(server_key);
         if b_pub.is_zero() || &b_pub % &self.group.n == BigUint::zero() {
             return Err(Error::InvalidSrpGroup);
         }
@@ -2263,7 +2290,11 @@ impl SrpAuthenticator {
     }
 
     pub fn handle_client_key(&mut self, client_key: impl AsRef<[u8]>) -> Result<Vec<u8>> {
-        let a_pub = BigUint::from_bytes_be(client_key.as_ref());
+        let client_key = client_key.as_ref();
+        if client_key.is_empty() || client_key.len() > MAX_SRP_MODULUS_BYTES {
+            return Err(Error::InvalidSrpGroup);
+        }
+        let a_pub = BigUint::from_bytes_be(client_key);
         if a_pub.is_zero() || &a_pub % &self.record.group.n == BigUint::zero() {
             return Err(Error::InvalidSrpGroup);
         }
@@ -2286,6 +2317,9 @@ impl SrpAuthenticator {
         };
         let verifier = BigUint::from_bytes_be(&self.record.verifier);
         let u = srp_scrambler(&self.record.group, a_pub, b_pub, self.legacy_pad)?;
+        if &u % &self.record.group.n == BigUint::zero() {
+            return Err(Error::InvalidSrpGroup);
+        }
         let vu = verifier.modpow(&u, &self.record.group.n);
         let avu = (a_pub * vu) % &self.record.group.n;
         let shared = avu.modpow(&self.b, &self.record.group.n);
@@ -2341,7 +2375,7 @@ pub fn srp_private_key(
     let inner = inner.finalize();
 
     let mut outer = Sha256::new();
-    outer.update(canonical_srp_bytes(salt));
+    outer.update(salt);
     outer.update(inner);
     Ok(BigUint::from_bytes_be(&outer.finalize()))
 }
@@ -2423,7 +2457,7 @@ fn srp_client_proof(
     Ok(sha256_join(&[
         xor.to_vec(),
         sha256_join(&[username.as_bytes().to_vec()]).to_vec(),
-        canonical_srp_bytes(salt),
+        salt.to_vec(),
         minimal_bytes(a_pub),
         minimal_bytes(b_pub),
         key.to_vec(),
@@ -2497,11 +2531,7 @@ fn read_tlv(input: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
 fn random_salt() -> Result<Vec<u8>> {
     let mut salt = [0; SRP_DEFAULT_SALT_LEN];
     getrandom::getrandom(&mut salt).map_err(|_| Error::RandomNonce)?;
-    let salt = canonical_srp_bytes(&salt);
-    if salt.is_empty() {
-        return random_salt();
-    }
-    Ok(salt)
+    Ok(salt.to_vec())
 }
 
 fn random_nonzero_below(max: &BigUint) -> Result<BigUint> {
@@ -2538,8 +2568,57 @@ fn minimal_bytes(value: &BigUint) -> Vec<u8> {
     }
 }
 
-fn canonical_srp_bytes(input: &[u8]) -> Vec<u8> {
-    minimal_bytes(&BigUint::from_bytes_be(input))
+fn is_probable_safe_prime(n: &BigUint) -> bool {
+    const SMALL_PRIMES: [u32; 25] = [
+        3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+        97, 101,
+    ];
+    let one = BigUint::from(1u8);
+    let q = (n - &one) >> 1;
+    if (&q & &one).is_zero() {
+        return false;
+    }
+    for prime in SMALL_PRIMES {
+        let p = BigUint::from(prime);
+        if (n % &p).is_zero() || (&q % &p).is_zero() {
+            return false;
+        }
+    }
+    is_probable_prime(n) && is_probable_prime(&q)
+}
+
+fn is_probable_prime(n: &BigUint) -> bool {
+    let one = BigUint::from(1u8);
+    let two = BigUint::from(2u8);
+    let n_minus_one = n - &one;
+    let mut d = n_minus_one.clone();
+    let mut s = 0u32;
+    while (&d & &one).is_zero() {
+        d >>= 1;
+        s += 1;
+    }
+    for base in [2u32, 3, 5, 7] {
+        let a = BigUint::from(base);
+        if &a >= n {
+            continue;
+        }
+        let mut x = a.modpow(&d, n);
+        if x == one || x == n_minus_one {
+            continue;
+        }
+        let mut witness = true;
+        for _ in 1..s {
+            x = x.modpow(&two, n);
+            if x == n_minus_one {
+                witness = false;
+                break;
+            }
+        }
+        if witness {
+            return false;
+        }
+    }
+    true
 }
 
 fn sha256_join(parts: &[Vec<u8>]) -> [u8; SRP_SHA256_DIGEST_LENGTH] {
@@ -3186,6 +3265,116 @@ mod tests {
             SrpGroup::from_hex(SRP_TEST_N_512, "2").unwrap_err(),
             Error::InvalidSrpGroup
         );
+    }
+
+    #[test]
+    fn srp_group_rejects_composite_modulus_and_order_two_generator() {
+        let default = SrpGroup::default_2048();
+        let n_minus_one = (&default.n - BigUint::from(1u8)).to_bytes_be();
+        assert_eq!(
+            SrpGroup::from_bytes(&default.modulus_bytes(), &n_minus_one),
+            Err(Error::InvalidSrpGroup)
+        );
+
+        // Odd composite modulus (divisible by 3 * 5) of valid 2048-bit length.
+        let mut composite = default.modulus_bytes();
+        let composite_num = BigUint::from_bytes_be(&composite);
+        let multiple_of_15 = &composite_num - (&composite_num % BigUint::from(15u8));
+        let odd_composite = if (&multiple_of_15 & BigUint::from(1u8)).is_zero() {
+            multiple_of_15 + BigUint::from(15u8)
+        } else {
+            multiple_of_15
+        };
+        composite = odd_composite.to_bytes_be();
+        assert_eq!(
+            SrpGroup::from_bytes(&composite, &[2]),
+            Err(Error::InvalidSrpGroup)
+        );
+    }
+
+    #[test]
+    fn srp_salt_with_leading_zero_bytes_is_preserved_verbatim() {
+        let mut salt = vec![0x00, 0x00];
+        salt.extend_from_slice(&hex(SAMPLE_SALT)[2..]);
+        assert_eq!(salt.len(), 32);
+        let group = SrpGroup::default_2048();
+        let record = SrpUserRecord::from_password_with_salt(
+            "rist",
+            b"mainprofile",
+            &salt,
+            1,
+            SrpHashVersion::CorrectSha256,
+            group.clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(record.salt, salt);
+        assert!(record.verify_password(b"mainprofile").unwrap());
+        assert!(!record.verify_password(b"wrong").unwrap());
+
+        // Must differ from stripped salt (RFC 5054 / librist hashes raw bytes).
+        let stripped_verifier = srp_verifier(
+            &group,
+            "rist",
+            b"mainprofile",
+            &salt[2..],
+            SrpHashVersion::CorrectSha256,
+        )
+        .unwrap();
+        assert_ne!(record.verifier, stripped_verifier);
+
+        let mut store = SrpCredentialStore::new();
+        store.upsert(record);
+        let mut auth = EapSrpAuthenticatorSession::new(store).with_initial_identifier(11);
+        let mut client = EapSrpClientSession::new("rist", b"mainprofile");
+        let start = client.start();
+        let id_req = auth.handle_frame(&start).unwrap().unwrap();
+        let id_resp = client.handle_frame(&id_req).unwrap().unwrap();
+        let challenge = auth.handle_frame(&id_resp).unwrap().unwrap();
+        let pub_a = client.handle_frame(&challenge).unwrap().unwrap();
+        let pub_b = auth.handle_frame(&pub_a).unwrap().unwrap();
+        let m1 = client.handle_frame(&pub_b).unwrap().unwrap();
+        let m2 = auth.handle_frame(&m1).unwrap().unwrap();
+        let ack = client.handle_frame(&m2).unwrap().unwrap();
+        assert!(auth.handle_frame(&ack).unwrap().is_none());
+        assert!(client.authenticated());
+        assert!(auth.authenticated());
+        assert_eq!(client.session_key(), auth.session_key());
+    }
+
+    #[test]
+    fn unauthenticated_v4_eapol_frame_does_not_poison_v3_negotiation() {
+        let mut store = SrpCredentialStore::new();
+        store.stage_password("rist", b"mainprofile").unwrap();
+        let mut auth = EapSrpAuthenticatorSession::new(store)
+            .with_initial_identifier(19)
+            .with_eap_version(EAPOL_VERSION_4);
+        let mut client = EapSrpClientSession::new("rist", b"mainprofile")
+            .with_eap_version(EAPOL_VERSION_3);
+
+        // Inject a bogus v4 EAPOL frame of unknown type into both sides before auth.
+        let bogus_v4 = EapolFrame {
+            version: EAPOL_VERSION_4,
+            packet_type: 0x7f,
+            payload: Vec::new(),
+        };
+        assert!(auth.handle_frame(&bogus_v4).unwrap().is_none());
+        assert!(client.handle_frame(&bogus_v4).unwrap().is_none());
+
+        let start = client.start();
+        let id_req = auth.handle_frame(&start).unwrap().unwrap();
+        let id_resp = client.handle_frame(&id_req).unwrap().unwrap();
+        let challenge = auth.handle_frame(&id_resp).unwrap().unwrap();
+        let pub_a = client.handle_frame(&challenge).unwrap().unwrap();
+        let pub_b = auth.handle_frame(&pub_a).unwrap().unwrap();
+        let m1 = client.handle_frame(&pub_b).unwrap().unwrap();
+        let m2 = auth.handle_frame(&m1).unwrap().unwrap();
+        let ack = client.handle_frame(&m2).unwrap().unwrap();
+        assert!(auth.handle_frame(&ack).unwrap().is_none());
+        assert!(auth.authenticated());
+        assert!(client.authenticated());
+        assert!(!auth.negotiated_v4());
+        assert!(!client.negotiated_v4());
     }
 
     fn legacy_test_group() -> SrpGroup {
