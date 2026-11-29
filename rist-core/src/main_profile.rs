@@ -1871,6 +1871,17 @@ impl MainSenderCore {
         decode_main_packet(packet, self.rx_key.as_mut())
     }
 
+    /// Decodes a Main-profile datagram using a caller-owned `scratch` buffer
+    /// for decryption so reduced-header data and RTCP packets avoid per-packet
+    /// heap allocations and header shifts.
+    pub fn decode_datagram_into<'a>(
+        &mut self,
+        packet: &'a [u8],
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<crate::packet::gre::DecodedMainPacket<'a>> {
+        crate::packet::gre::decode_main_packet_into(packet, self.rx_key.as_mut(), scratch)
+    }
+
     /// Whether a receive key is configured (then every packet but EAPOL
     /// must arrive encrypted).
     pub fn has_rx_key(&self) -> bool {
@@ -2509,6 +2520,17 @@ impl MainReceiverCore {
 
     pub fn decode_datagram(&mut self, packet: &[u8]) -> Result<MainPacket> {
         decode_main_packet(packet, self.rx_key.as_mut())
+    }
+
+    /// Decodes a Main-profile datagram using a caller-owned `scratch` buffer
+    /// for decryption so reduced-header data and RTCP packets avoid per-packet
+    /// heap allocations and header shifts.
+    pub fn decode_datagram_into<'a>(
+        &mut self,
+        packet: &'a [u8],
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<crate::packet::gre::DecodedMainPacket<'a>> {
+        crate::packet::gre::decode_main_packet_into(packet, self.rx_key.as_mut(), scratch)
     }
 
     pub fn fresh_session(&self) -> Self {

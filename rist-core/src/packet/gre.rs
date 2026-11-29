@@ -475,6 +475,54 @@ pub enum MainPacket {
     },
 }
 
+/// Borrowed Main-profile decode result that avoids allocating on the hot
+/// reduced-header (RTP/RTCP) receive path for both clear and encrypted packets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedMainPacket<'a> {
+    Reduced(ReducedPacket<'a>),
+    Other(MainPacket),
+}
+
+/// Parses one Main-profile datagram, decrypting into `scratch` when `key` is
+/// configured so reduced-header data and RTCP packets borrow directly without
+/// allocating or shifting headers.
+pub fn decode_main_packet_into<'a>(
+    input: &'a [u8],
+    key: Option<&mut PskKey>,
+    scratch: &'a mut Vec<u8>,
+) -> Result<DecodedMainPacket<'a>> {
+    let (gre, offset) = GreHeader::decode(input)?;
+    if gre.protocol_type == GRE_PROTOCOL_TYPE_EAPOL {
+        return Ok(DecodedMainPacket::Other(MainPacket::Eapol(
+            EapolGrePacket {
+                gre,
+                frame: EapolFrame::decode(&input[offset..])?,
+            },
+        )));
+    }
+    if let Some(key) = key {
+        require_encrypted(&gre, key)?;
+        decrypt_checked_into(gre, &input[offset..], key, scratch)?;
+        if is_reduced_payload(gre, scratch) {
+            return Ok(DecodedMainPacket::Reduced(ReducedPacket::decode_after_gre(
+                gre,
+                scratch.as_slice(),
+            )?));
+        }
+        return decode_main_payload(gre, scratch.clone()).map(DecodedMainPacket::Other);
+    }
+    if gre.key.is_some() {
+        return Err(Error::UnsupportedGreProtocol(gre.protocol_type));
+    }
+    let payload = &input[offset..];
+    if is_reduced_payload(gre, payload) {
+        return Ok(DecodedMainPacket::Reduced(ReducedPacket::decode_after_gre(
+            gre, payload,
+        )?));
+    }
+    decode_main_payload(gre, payload.to_vec()).map(DecodedMainPacket::Other)
+}
+
 /// Parses one Main-profile datagram exactly once at the GRE boundary and
 /// decrypts its payload at most once before typed dispatch.
 ///
@@ -537,7 +585,12 @@ pub fn screen_clear_datagram(input: &[u8], key: &mut PskKey) -> Result<()> {
 /// PSK checks: a known GRE protocol type, a nonce that is not shut out, a
 /// nonce change the rate limit allows, and decrypted contents that pass
 /// [`check_decrypted`]. Each rejection is counted on `key`.
-fn decrypt_checked(gre: GreHeader, body: &[u8], key: &mut PskKey) -> Result<Vec<u8>> {
+fn decrypt_checked_into(
+    gre: GreHeader,
+    body: &[u8],
+    key: &mut PskKey,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let (Some(nonce), Some(sequence)) = (gre.key, gre.sequence) else {
         return Err(Error::UnsupportedGreProtocol(gre.protocol_type));
     };
@@ -552,9 +605,15 @@ fn decrypt_checked(gre: GreHeader, body: &[u8], key: &mut PskKey) -> Result<Vec<
         key.note_rejected();
         return Err(Error::PskCheckFailed);
     }
-    key.decrypt_checked_with(nonce, gre.version, sequence, body, |decrypted| {
+    key.decrypt_checked_into(nonce, gre.version, sequence, body, out, |decrypted| {
         check_decrypted(gre.protocol_type, decrypted)
     })
+}
+
+fn decrypt_checked(gre: GreHeader, body: &[u8], key: &mut PskKey) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(body.len());
+    decrypt_checked_into(gre, body, key, &mut out)?;
+    Ok(out)
 }
 
 /// The checks RIST Main PSK allows on a decrypted payload. AES-CTR has no
@@ -865,6 +924,15 @@ impl<'a> ReducedPacket<'a> {
             reduced,
             payload: &input[offset..],
         })
+    }
+
+    pub fn into_owned(self) -> OwnedReducedPacket {
+        OwnedReducedPacket {
+            gre: self.gre,
+            vsf: self.vsf,
+            reduced: self.reduced,
+            payload: self.payload.to_vec(),
+        }
     }
 }
 

@@ -324,8 +324,9 @@ fn run(
             }
         }
     }
+    enable_recv_batching(&mut ordered.receiver);
     let mut events = Events::with_capacity(8);
-    let mut scratch = [0; MAX_RIST_DATAGRAM_SIZE];
+    let mut scratch = [0; MAX_RIST_DATAGRAM_SIZE + 1];
     while !shared.stop.load(Ordering::Relaxed) {
         let more_control = drain_simple_control(&mut ordered.receiver, &mut scratch)?;
         let mut more_media = true;
@@ -358,7 +359,7 @@ fn run(
         } else {
             shared.output.lock().unwrap().fifo.refresh(&ordered);
         }
-        if more_media || more_control {
+        if more_media || more_control || has_buffered_datagrams(&ordered.receiver) {
             continue;
         }
         let deadline = transport_deadline
@@ -380,6 +381,20 @@ fn run(
         }
     }
     Ok(())
+}
+
+fn enable_recv_batching(receiver: &mut Receiver) {
+    match receiver {
+        Receiver::Simple(receiver) => receiver.set_recv_batching(true),
+        Receiver::Main(receiver) => receiver.set_recv_batching(true),
+    }
+}
+
+fn has_buffered_datagrams(receiver: &Receiver) -> bool {
+    match receiver {
+        Receiver::Simple(receiver) => receiver.has_buffered_datagrams(),
+        Receiver::Main(receiver) => receiver.has_buffered_datagrams(),
+    }
 }
 
 fn drain_simple_control(receiver: &mut Receiver, scratch: &mut [u8]) -> io::Result<bool> {

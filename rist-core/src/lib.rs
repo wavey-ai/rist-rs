@@ -42,7 +42,7 @@ pub use main_profile::{
     MainSessionTimers,
 };
 pub use mpegts::{expand_null_packets, suppress_null_packets, NullPacketSuppression};
-pub use packet::gre::MainPacket;
+pub use packet::gre::{DecodedMainPacket, MainPacket};
 pub use pairing::{MergeMode, PayloadPairMerger, SplitMode};
 pub use profile::Profile;
 pub use recovery::{

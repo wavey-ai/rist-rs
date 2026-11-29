@@ -3024,11 +3024,15 @@ impl BurstRate {
 /// sizes the duplicate-detection ring, and tells the first packet after a
 /// long outage (the time since the last arrival is consistent with the
 /// sequences skipped) from a stale packet (no such time passed).
+const ADVANCE_MARK_SLOTS: usize = ADVANCE_MARKS + 1;
+
 #[derive(Debug, Clone, Default)]
 struct SequenceAdvance {
-    /// (instant, highest) every window / ADVANCE_MARKS, at most
-    /// ADVANCE_MARKS + 1 of them.
-    marks: VecDeque<(Instant, u32)>,
+    /// Fixed ring of `(instant, highest)` every `window / ADVANCE_MARKS`, at
+    /// most `ADVANCE_MARKS + 1` of them (never heap-allocates on the RX path).
+    marks: [Option<(Instant, u32)>; ADVANCE_MARK_SLOTS],
+    marks_head: usize,
+    marks_len: usize,
     next_mark_at: Option<Instant>,
     /// The most sequences the highest advanced between the oldest mark and
     /// a new one.
@@ -3047,11 +3051,14 @@ impl SequenceAdvance {
         }
         let interval = (window / ADVANCE_MARKS as u32).max(Duration::from_millis(1));
         self.next_mark_at = Some(now + interval);
-        if self.marks.len() > ADVANCE_MARKS {
-            self.marks.pop_front();
+        if self.marks_len == ADVANCE_MARK_SLOTS {
+            self.marks_head = (self.marks_head + 1) % ADVANCE_MARK_SLOTS;
+            self.marks_len -= 1;
         }
-        self.marks.push_back((now, highest));
-        let &(since, first) = self.marks.front()?;
+        let tail = (self.marks_head + self.marks_len) % ADVANCE_MARK_SLOTS;
+        self.marks[tail] = Some((now, highest));
+        self.marks_len += 1;
+        let (since, first) = self.marks[self.marks_head]?;
         let advance = highest.wrapping_sub(first);
         if advance >= 1 << 31 {
             return None;
@@ -3073,7 +3080,9 @@ impl SequenceAdvance {
     /// Forgets the marks (a new sender, or a forward jump that is no
     /// rate); the rates seen are kept.
     fn reset(&mut self) {
-        self.marks.clear();
+        self.marks = [None; ADVANCE_MARK_SLOTS];
+        self.marks_head = 0;
+        self.marks_len = 0;
         self.next_mark_at = None;
     }
 }
