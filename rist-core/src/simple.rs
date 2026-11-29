@@ -1015,6 +1015,9 @@ impl SimpleSenderCore {
         ntp_timestamp: u64,
         now: Instant,
     ) -> OutboundPacket {
+        if sequence.wrapping_sub(self.next_sequence) < (1 << 31) {
+            self.next_sequence = sequence.wrapping_add(1);
+        }
         self.store_payload(sequence, payload, ntp_timestamp, now, None);
         OutboundPacket {
             sequence,
@@ -1533,6 +1536,9 @@ impl SimpleSenderCore {
         materialize: impl FnOnce(u32, &[u8]) -> T,
     ) {
         self.tail.probe_taken(now);
+        if self.recovery.mode == RecoveryMode::Disabled {
+            return;
+        }
         let Some(packet) = self.history.get(self.tail.last_sequence) else {
             return;
         };
@@ -1557,6 +1563,7 @@ impl SimpleSenderCore {
                 return;
             }
         } else if maximum_bytes > 0 && bytes > maximum_bytes {
+            state.stats.retransmit_refused_bitrate += 1;
             return;
         } else {
             state.retry_window_bytes = bytes;
@@ -2057,8 +2064,9 @@ impl SimpleSenderCore {
                 ssrc: self.ssrc,
                 ntp_timestamp,
                 rtp_timestamp: mpegts_rtp_timestamp(media_ntp),
-                sender_packets: self.stats.sent_packets.min(u64::from(u32::MAX)) as u32,
-                sender_bytes: self.stats.sent_bytes.min(u64::from(u32::MAX)) as u32,
+                // RFC 3550 §6.4.1: sender packet and octet counts wrap modulo 2^32.
+                sender_packets: self.stats.sent_packets as u32,
+                sender_bytes: self.stats.sent_bytes as u32,
             },
             out,
         );
@@ -2757,7 +2765,7 @@ impl PlayoutBufferRamp {
             to,
             starts_at: now,
             step,
-            interval: step * 8,
+            interval: step.saturating_mul(8),
         })
     }
 
@@ -2774,9 +2782,9 @@ impl PlayoutBufferRamp {
         let window = if finished {
             self.to
         } else if self.from < self.to {
-            self.from + self.step * completed
+            self.from.saturating_add(self.step.saturating_mul(completed))
         } else {
-            self.from - self.step * completed
+            self.from.saturating_sub(self.step.saturating_mul(completed))
         };
         crate::recovery::ReceiveBufferState {
             window,
@@ -3315,7 +3323,12 @@ impl SimpleReceiverCore {
             let rtt = self
                 .rtt
                 .srtt_micros()
-                .map(Duration::from_micros)
+                .map(|us| {
+                    Duration::from_micros(us).clamp(
+                        self.recovery.rtt_min,
+                        self.recovery.rtt_max.max(self.recovery.rtt_min),
+                    )
+                })
                 .unwrap_or(self.recovery.rtt_min);
             let base = rtt
                 .saturating_mul(rtt_multiplier)
@@ -4454,13 +4467,21 @@ impl SimpleReceiverCore {
             backoff: measuring && measured.is_none(),
             copy_gap,
         };
+        let initial_delay = self.first_nack_delay(now);
+        let max_cutoff = self
+            .missing_tracker
+            .recovery_age()
+            .saturating_sub(initial_delay);
         let min_time_left = if measuring {
-            self.rtt.for_spacing().unwrap_or(Duration::ZERO)
+            self.rtt
+                .for_spacing()
+                .map(|sample| sample.clamp(rtt_min, rtt_max).min(max_cutoff))
+                .unwrap_or(Duration::ZERO)
         } else {
             Duration::ZERO
         };
         let schedule = NackSchedule {
-            initial_delay: self.first_nack_delay(now),
+            initial_delay,
             repeat_delay: repeat.delay,
             max_retries: recovery.max_retries,
             min_time_left,
@@ -4552,6 +4573,8 @@ impl SimpleReceiverCore {
             produced += copies;
             echo_sent |= copy_echo;
             due.clear();
+        } else {
+            self.missing_tracker.discard_due_copies(now);
         }
         self.nack_scratch = due;
         (produced, echo_sent)
@@ -4707,10 +4730,13 @@ impl SimpleReceiverCore {
                     responses.push(self.build_echo_response(ssrc, ntp_timestamp, now_ntp));
                 }
                 RtcpPacket::Echo(Echo {
+                    ssrc,
                     ntp_timestamp,
                     kind: EchoKind::Response { delay },
-                    ..
-                }) if self.tuning.measure_rtt && ntp_timestamp <= now_ntp => {
+                }) if self.tuning.measure_rtt
+                    && (ssrc & !1) == (self.flow_id & !1)
+                    && ntp_timestamp <= now_ntp =>
+                {
                     let rtt = calculate_rtt_micros(ntp_timestamp, now_ntp, delay);
                     if rtt <= MAX_RTT_SAMPLE_MICROS {
                         self.rtt.sample(rtt);
@@ -4802,7 +4828,8 @@ impl SimpleReceiverCore {
             ssrc: self.flow_id,
             recv_ssrc: self.peer_ssrc.unwrap_or(self.flow_id),
             fraction_lost,
-            cumulative_packet_loss: cumulative_loss.min(0x00ff_ffff) as u32,
+            // RFC 3550 §6.4.1: signed 24-bit integer; clamp at max positive value.
+            cumulative_packet_loss: cumulative_loss.min(0x007f_ffff) as u32,
             highest_sequence,
             jitter: 0,
             last_sender_report,
@@ -8068,6 +8095,84 @@ mod tests {
             assert_eq!(receiver.missing_sequences(), vec![1], "{ssrc:#x}");
             assert_eq!(receiver.stats().holes_reset, 0, "{ssrc:#x}");
         }
+    }
+
+    #[test]
+    fn rtt_spike_does_not_deadlock_fresh_hole_nacks() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut recovery = RecoveryConfig::default();
+        recovery.length_min = ms(120);
+        recovery.length_max = ms(120);
+        recovery.reorder_buffer = ms(15);
+        recovery.rtt_min = ms(20);
+        recovery.rtt_max = ms(500);
+        let mut receiver = SimpleReceiverCore::new(0x1122_3344, "rust", NackMode::Range)
+            .with_recovery_config(recovery, CongestionControlMode::Normal)
+            .with_recovery_tuning(adaptive_tuning());
+
+        // Inject a 2-second echo RTT spike (> recovery_age).
+        let sent_ntp = ntp_from_unix_duration(Duration::from_secs(10));
+        let recv_ntp = ntp_from_unix_duration(Duration::from_secs(12));
+        let mut echo_resp = Vec::new();
+        encode_echo(
+            Echo {
+                ssrc: 0x1122_3344,
+                ntp_timestamp: sent_ntp,
+                kind: EchoKind::Response { delay: 0 },
+            },
+            &mut echo_resp,
+        );
+        receiver
+            .handle_rtcp_with_report_at(&echo_resp, recv_ntp)
+            .unwrap();
+        assert_eq!(receiver.stats().rtt_samples_echo, 1);
+
+        // Open a fresh hole (seq 1 missing) and verify its first NACK is sent,
+        // rather than abandoned before a single attempt.
+        let pkt = |seq| encode_packet(RtpHeader::new_mpegts(seq, 90_000, 0x1122_3344), b"data");
+        receiver.accept_packet_at(&pkt(0), start).unwrap();
+        receiver.accept_packet_at(&pkt(2), start).unwrap();
+        let due_at = receiver.next_nack_at().unwrap();
+        let nack = receiver.poll_rtcp(due_at, recv_ntp).unwrap();
+        assert_eq!(decode_nacks_from_compound(&nack).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn send_payload_with_sequence_above_32768_extends_nacks_correctly() {
+        let start = Instant::now();
+        let ntp = ntp_from_unix_duration(Duration::from_secs(5));
+        let mut sender = SimpleSenderCore::new(0x1122_3344, 64);
+        let _ = sender.send_payload_with_sequence(40_000, b"hello", ntp, start);
+        let nack =
+            crate::packet::rtcp::encode_nack_compound(NackMode::Range, 0x1122_3344, "rx", &[40_000]);
+        let outcome = sender
+            .handle_feedback_outcome_at(&nack, ntp, start + Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(outcome.retries.len(), 1);
+        assert_eq!(outcome.retries[0].sequence, 40_000);
+    }
+
+    #[test]
+    fn receiver_ignores_foreign_ssrc_echo_responses() {
+        let mut receiver = SimpleReceiverCore::new(0x1122_3344, "rust", NackMode::Range)
+            .with_recovery_tuning(adaptive_tuning());
+        let sent_ntp = ntp_from_unix_duration(Duration::from_secs(10));
+        let recv_ntp = ntp_from_unix_duration(Duration::from_secs(10) + Duration::from_millis(25));
+        let mut foreign = Vec::new();
+        encode_echo(
+            Echo {
+                ssrc: 0x5566_7788,
+                ntp_timestamp: sent_ntp,
+                kind: EchoKind::Response { delay: 0 },
+            },
+            &mut foreign,
+        );
+        receiver
+            .handle_rtcp_with_report_at(&foreign, recv_ntp)
+            .unwrap();
+        assert_eq!(receiver.stats().rtt_samples_echo, 0);
+        assert_eq!(receiver.rtt().srtt_micros(), None);
     }
 
     fn ts_packet(pid: u16, label: &[u8]) -> Vec<u8> {

@@ -2020,6 +2020,10 @@ impl MissingTracker {
                         self.advance_fresh();
                     }
                     self.pop_recovered_front();
+                    if self.live == 0 {
+                        self.schedule.clear();
+                        self.copies.clear();
+                    }
                     self.mark_seen(sequence);
                     return observation(sequence, false, true, Vec::new());
                 }
@@ -2118,6 +2122,9 @@ impl MissingTracker {
     /// sequence, or `None` when no hole waits for a NACK. O(1). It can be
     /// early (a scheduled hole recovered since), never late.
     pub fn next_nack_at(&self) -> Option<Instant> {
+        if self.live == 0 {
+            return None;
+        }
         let scheduled = self.schedule.peek().map(|Reverse((due, _))| *due);
         let copy = self.copies.peek().map(|Reverse((due, _))| *due);
         let fresh = self
@@ -2125,6 +2132,23 @@ impl MissingTracker {
             .get(self.fresh)
             .map(|hole| hole.first_missing_at + self.initial_delay);
         [scheduled, copy, fresh].into_iter().flatten().min()
+    }
+
+    /// Discards expired or overdue NACK copy entries up to `now` when copy
+    /// transmission was skipped due to return-bandwidth or per-poll packet caps.
+    pub fn discard_due_copies(&mut self, now: Instant) {
+        while let Some(&Reverse((due, sequence))) = self.copies.peek() {
+            if due > now {
+                break;
+            }
+            self.copies.pop();
+            if let Some(index) = self.find_hole(sequence) {
+                let hole = &mut self.holes[index];
+                if hole.copy_at == Some(due) {
+                    hole.copy_at = None;
+                }
+            }
+        }
     }
 
     /// Appends up to `limit` holes whose NACK copy is due at `now`, oldest

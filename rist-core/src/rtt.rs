@@ -13,7 +13,7 @@ use std::time::Duration;
 /// the sender refuse a re-request that the receiver timed correctly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RttEstimator {
-    srtt_us: Option<u64>,
+    eight_times_srtt_us: Option<u64>,
     last_us: Option<u64>,
     min_us: Option<u64>,
     samples: u64,
@@ -24,12 +24,14 @@ impl RttEstimator {
         Self::default()
     }
 
-    /// Folds one sample (microseconds) into the estimate.
+    /// Folds one sample (microseconds) into the estimate using librist's
+    /// 1/8 fixed-point accumulator (`eight_times_rtt`) so small samples
+    /// converge without integer-division stalling.
     pub fn sample(&mut self, us: u64) {
         self.last_us = Some(us);
-        self.srtt_us = Some(match self.srtt_us {
-            None => us,
-            Some(srtt) => srtt - srtt / 8 + us / 8,
+        self.eight_times_srtt_us = Some(match self.eight_times_srtt_us {
+            None => us.saturating_mul(8),
+            Some(eight) => eight.saturating_sub(eight / 8).saturating_add(us),
         });
         self.min_us = Some(self.min_us.map_or(us, |min| min.min(us)));
         self.samples += 1;
@@ -40,7 +42,7 @@ impl RttEstimator {
     }
 
     pub fn is_measured(&self) -> bool {
-        self.srtt_us.is_some()
+        self.eight_times_srtt_us.is_some()
     }
 
     pub fn samples(&self) -> u64 {
@@ -48,7 +50,7 @@ impl RttEstimator {
     }
 
     pub fn srtt_micros(&self) -> Option<u64> {
-        self.srtt_us
+        self.eight_times_srtt_us.map(|eight| eight / 8)
     }
 
     pub fn last_micros(&self) -> Option<u64> {
@@ -61,7 +63,7 @@ impl RttEstimator {
 
     /// max(smoothed, last): how long a receiver waits before re-requesting.
     pub fn for_renack(&self) -> Option<Duration> {
-        let srtt = self.srtt_us?;
+        let srtt = self.srtt_micros()?;
         Some(Duration::from_micros(
             srtt.max(self.last_us.unwrap_or(srtt)),
         ))
@@ -69,7 +71,7 @@ impl RttEstimator {
 
     /// min(smoothed, last): the basis of a sender's repair spacing.
     pub fn for_spacing(&self) -> Option<Duration> {
-        let srtt = self.srtt_us?;
+        let srtt = self.srtt_micros()?;
         Some(Duration::from_micros(
             srtt.min(self.last_us.unwrap_or(srtt)),
         ))
@@ -97,5 +99,15 @@ mod tests {
         assert_eq!(rtt.min_micros(), Some(10_000));
         assert_eq!(rtt.for_spacing(), Some(Duration::from_micros(10_000)));
         assert_eq!(rtt.samples(), 3);
+    }
+
+    #[test]
+    fn small_rtt_samples_converge_without_truncation_stall() {
+        let mut rtt = RttEstimator::new();
+        rtt.sample(0);
+        for _ in 0..64 {
+            rtt.sample(7);
+        }
+        assert_eq!(rtt.srtt_micros(), Some(7));
     }
 }
