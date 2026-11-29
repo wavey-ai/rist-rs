@@ -3985,6 +3985,7 @@ pub struct MainMioSender {
     srp_tx_publication: SrpPassphraseRetry,
     srp_authenticator: Option<EapSrpAuthenticatorSession>,
     srp_candidates: HashMap<SocketAddr, EapSrpAuthenticatorSession>,
+    srp_candidate_activity: HashMap<SocketAddr, Instant>,
     /// With a receive key, until a listening sender has chosen its peer:
     /// each candidate source's own copy of the key (least recently heard
     /// first), so one source's packets never touch another's nonce state.
@@ -4565,6 +4566,7 @@ impl MainMioSender {
             srp_tx_publication: SrpPassphraseRetry::default(),
             srp_authenticator: None,
             srp_candidates: HashMap::new(),
+            srp_candidate_activity: HashMap::new(),
             rx_candidates: VecDeque::new(),
             peer,
             listening: peer.is_none(),
@@ -4728,6 +4730,7 @@ impl MainMioSender {
         self.srp_tx_publication = SrpPassphraseRetry::default();
         self.srp_authenticator = None;
         self.srp_candidates.clear();
+        self.srp_candidate_activity.clear();
         self.last_reauthentication = None;
         self.buffer_offers_remaining = INITIAL_BUFFER_OFFER_COPIES;
     }
@@ -4743,6 +4746,7 @@ impl MainMioSender {
         self.srp_tx_publication = SrpPassphraseRetry::default();
         self.srp_authenticator = Some(session);
         self.srp_candidates.clear();
+        self.srp_candidate_activity.clear();
         self.buffer_offers_remaining = INITIAL_BUFFER_OFFER_COPIES;
     }
 
@@ -4761,6 +4765,7 @@ impl MainMioSender {
             .stage_password(username, password)
             .map_err(core_to_io_error)?;
         self.srp_candidates.clear();
+        self.srp_candidate_activity.clear();
         Ok(record)
     }
 
@@ -6121,15 +6126,38 @@ impl MainMioSender {
         let Some(template) = &self.srp_authenticator else {
             return Ok(false);
         };
+        let now = Instant::now();
         if !self.srp_candidates.contains_key(&from)
             && self.srp_candidates.len() >= DEFAULT_MAIN_PEER_CAPACITY
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Main sender SRP candidate capacity is full",
-            ));
+            let idle_limit = self.timers.config().session_timeout;
+            let active_peer = self.peer;
+            let candidates = &self.srp_candidates;
+            let mut expired = Vec::new();
+            for (&addr, &last) in &self.srp_candidate_activity {
+                if active_peer == Some(addr) {
+                    continue;
+                }
+                let unauthenticated = candidates
+                    .get(&addr)
+                    .map_or(true, |session| !session.authenticated());
+                if unauthenticated && now.saturating_duration_since(last) >= idle_limit {
+                    expired.push(addr);
+                }
+            }
+            for addr in expired {
+                self.srp_candidates.remove(&addr);
+                self.srp_candidate_activity.remove(&addr);
+            }
+            if self.srp_candidates.len() >= DEFAULT_MAIN_PEER_CAPACITY {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Main sender SRP candidate capacity is full",
+                ));
+            }
         }
         let template = template.clone();
+        self.srp_candidate_activity.insert(from, now);
         let session = self.srp_candidates.entry(from).or_insert_with(|| template);
         let authenticated = session.authenticated();
         let was_proved = session.proof_complete();
@@ -6365,9 +6393,11 @@ pub struct MainMioMultiSender {
     retry_cadence: RetryCadence,
     librist_buffer_offer: LibristBufferOffer,
     advanced_compression: Option<bool>,
+    shared_lz4: Option<(rist_core::advanced::Lz4Compressor, Vec<u8>)>,
     session_config: MainSessionConfig,
     srp: Option<EapSrpClientSession>,
     peers: Vec<MainMioPeer>,
+    peer_index: HashMap<(Option<usize>, SocketAddr), usize>,
     peer_runtime: Vec<MainMultiSenderPeerRuntime>,
     selector: WeightedPeerSelector,
     pending: VecDeque<PendingMultiDatagram>,
@@ -6583,9 +6613,11 @@ impl MainMioMultiSender {
             retry_cadence: RetryCadence::default(),
             librist_buffer_offer: LibristBufferOffer::default(),
             advanced_compression: None,
+            shared_lz4: None,
             session_config: MainSessionConfig::default(),
             srp: None,
             peers: Vec::new(),
+            peer_index: HashMap::new(),
             peer_runtime: Vec::new(),
             selector: WeightedPeerSelector::new(),
             pending: VecDeque::with_capacity(PENDING_SEND_CAPACITY),
@@ -6859,6 +6891,7 @@ impl MainMioMultiSender {
         let index = self.peers.len();
         let runtime = self.new_peer_runtime(path);
         self.peers.push(MainMioPeer { addr: peer, weight });
+        self.peer_index.insert((path, peer), index);
         self.peer_runtime.push(runtime);
         if !path.is_some_and(|path| self.listeners.contains_key(&path)) {
             self.retry_cadence
@@ -7216,18 +7249,20 @@ impl MainMioMultiSender {
     ) -> io::Result<usize> {
         self.select_data_peers(now)?;
         self.ensure_pending_capacity_for(self.selected.len())?;
+        let pending_capacity = self.pending_capacity();
+        let mut any_compressed = false;
         for &peer in &self.selected {
             let runtime = &self.peer_runtime[peer];
-            if runtime.advanced_media(self.peers[peer].addr)
-                && runtime
-                    .advanced
-                    .as_ref()
-                    .is_some_and(|advanced| payload.len() > advanced.payload_limit())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Advanced payload is too large",
-                ));
+            if runtime.advanced_media(self.peers[peer].addr) {
+                if let Some(advanced) = runtime.advanced.as_ref() {
+                    if payload.len() > advanced.payload_limit() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Advanced payload is too large",
+                        ));
+                    }
+                    any_compressed |= advanced.compression_enabled();
+                }
             }
         }
         let Self {
@@ -7237,11 +7272,27 @@ impl MainMioMultiSender {
             pending,
             spare,
             encrypted,
+            shared_lz4,
             selected,
             peers,
             peer_runtime,
             ..
         } = self;
+        let precompressed = if any_compressed {
+            let (compressor, scratch) = shared_lz4.get_or_insert_with(|| {
+                (
+                    rist_core::advanced::Lz4Compressor::new(),
+                    Vec::with_capacity(MAX_RIST_DATAGRAM_SIZE),
+                )
+            });
+            if compressor.compress(payload, scratch) {
+                Some(Some(scratch.as_slice()))
+            } else {
+                Some(None)
+            }
+        } else {
+            None
+        };
         core.prepare_payload_with_rtp_sequence_and_source_port(
             payload,
             ntp_timestamp,
@@ -7263,16 +7314,21 @@ impl MainMioMultiSender {
                     let result = if runtime.advanced_media(destination) {
                         let advanced = runtime.advanced.as_mut().expect("negotiated Advanced");
                         packet.send_advanced_with_wire_len(&mut runtime.sender, |meta| {
-                            let (announcement, bytes, meta) = advanced.encode_media(
-                                meta,
-                                advanced_rtp_timestamp(original_timestamp.unwrap_or(ntp_timestamp)),
-                                payload,
-                                packet.source_port_override(),
-                            )?;
+                            let (announcement, bytes, meta) = advanced
+                                .encode_media_with_precompressed(
+                                    meta,
+                                    advanced_rtp_timestamp(
+                                        original_timestamp.unwrap_or(ntp_timestamp),
+                                    ),
+                                    payload,
+                                    packet.source_port_override(),
+                                    precompressed,
+                                )?;
                             advanced_multi::send_announcement_on_path(
                                 socket,
                                 pending,
                                 spare,
+                                pending_capacity,
                                 (path, destination),
                                 selected.len() - position,
                                 announcement,
@@ -7281,6 +7337,7 @@ impl MainMioMultiSender {
                                 socket,
                                 pending,
                                 spare,
+                                pending_capacity,
                                 (path, destination),
                                 bytes,
                                 &[],
@@ -7303,6 +7360,7 @@ impl MainMioMultiSender {
                                     socket,
                                     pending,
                                     spare,
+                                    pending_capacity,
                                     (path, destination),
                                     head,
                                     body,
@@ -7394,7 +7452,8 @@ impl MainMioMultiSender {
                             Some(index) => &mut paths[index].1,
                             None => &mut *socket,
                         };
-                        let announcement_room = pending.len() + remaining < PENDING_SEND_CAPACITY;
+                        let announcement_room =
+                            pending.len() + remaining < PENDING_SEND_CAPACITY.max(peers.len().saturating_mul(4));
                         let mut write = |head: &[u8], body: &[u8]| {
                             if socket.librist_socket_retries {
                                 send_parts(socket, destination.1, head, body)
@@ -7458,7 +7517,7 @@ impl MainMioMultiSender {
         let mut buf = self.inline.take_buf();
         let mut drained = false;
         for _ in 0..INLINE_READ_LIMIT {
-            if self.pending.len() >= PENDING_SEND_CAPACITY {
+            if self.pending.len() >= self.pending_capacity() {
                 break;
             }
             let (path, from, datagram) = match self.recv_from_path(&mut buf) {
@@ -7537,7 +7596,7 @@ impl MainMioMultiSender {
     }
 
     fn poll_peer_srp_publication(&mut self, peer: usize, now: Instant) -> io::Result<()> {
-        if self.pending.len() == PENDING_SEND_CAPACITY {
+        if self.pending.len() >= self.pending_capacity() {
             return Ok(());
         }
         let runtime = &self.peer_runtime[peer];
@@ -7652,7 +7711,7 @@ impl MainMioMultiSender {
         }
         let negotiation = BufferNegotiation::session(max_ms, 0);
         while self.peer_runtime[peer].buffer_offers_remaining > 0
-            && self.pending.len() < PENDING_SEND_CAPACITY
+            && self.pending.len() < self.pending_capacity()
         {
             let packet = self.core.build_buffer_negotiation_for_peer(
                 &mut self.peer_runtime[peer].sender,
@@ -7792,10 +7851,11 @@ impl MainMioMultiSender {
     /// Room left in the send queue, flushing it first when it is full; zero
     /// only when the socket would block with the queue full.
     fn pending_room(&mut self) -> io::Result<usize> {
-        if self.pending.len() >= PENDING_SEND_CAPACITY {
+        let capacity = self.pending_capacity();
+        if self.pending.len() >= capacity {
             self.flush_pending()?;
         }
-        Ok(PENDING_SEND_CAPACITY.saturating_sub(self.pending.len()))
+        Ok(capacity.saturating_sub(self.pending.len()))
     }
 
     /// The next repair due to an authenticated peer (the others get none
@@ -8146,11 +8206,7 @@ impl MainMioMultiSender {
         datagram: &[u8],
         type8: bool,
     ) -> io::Result<Option<MainSenderEvent>> {
-        let exact = self
-            .peers
-            .iter()
-            .zip(&self.peer_runtime)
-            .position(|(peer, runtime)| peer.addr == from && runtime.path == path);
+        let exact = self.peer_index.get(&(path, from)).copied();
         if self.advanced_compression.is_some() && AdvancedPacket::looks_like(datagram) {
             return match exact {
                 Some(peer) => self.handle_path_advanced(peer, from, datagram),
@@ -8703,7 +8759,7 @@ impl MainMioMultiSender {
                 Err(error) => return Err(error),
             }
             let pending = self.pending.pop_front().expect("front was checked");
-            if self.spare.len() < PENDING_SEND_CAPACITY {
+            if self.spare.len() < self.pending_capacity() {
                 self.spare.push(pending.datagram.bytes);
             }
         }
@@ -8714,12 +8770,16 @@ impl MainMioMultiSender {
         self.pending.len()
     }
 
+    pub(crate) fn pending_capacity(&self) -> usize {
+        PENDING_SEND_CAPACITY.max(self.peers.len().saturating_mul(4))
+    }
+
     fn ensure_pending_capacity(&self) -> io::Result<()> {
         self.ensure_pending_capacity_for(1)
     }
 
     fn ensure_pending_capacity_for(&self, additional: usize) -> io::Result<()> {
-        if self.pending.len().saturating_add(additional) > PENDING_SEND_CAPACITY {
+        if self.pending.len().saturating_add(additional) > self.pending_capacity() {
             Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "RIST pending-send queue is full",
@@ -8768,6 +8828,7 @@ impl MainMioMultiSender {
         path: Option<usize>,
         destination: SocketAddr,
     ) -> io::Result<DatagramWrite> {
+        let capacity = self.pending_capacity();
         let socket = match path {
             Some(index) => &mut self.paths[index].1,
             None => &mut self.socket,
@@ -8776,6 +8837,7 @@ impl MainMioMultiSender {
             socket,
             &mut self.pending,
             &mut self.spare,
+            capacity,
             (path, destination),
             packet,
             &[],
@@ -8787,17 +8849,19 @@ fn send_multi_or_queue(
     socket: &mut RtpUdpSocket,
     pending: &mut VecDeque<PendingMultiDatagram>,
     spare: &mut Vec<Vec<u8>>,
+    capacity: usize,
     (path, peer): (Option<usize>, SocketAddr),
     head: &[u8],
     body: &[u8],
 ) -> io::Result<()> {
-    write_multi_or_queue(socket, pending, spare, (path, peer), head, body).map(|_| ())
+    write_multi_or_queue(socket, pending, spare, capacity, (path, peer), head, body).map(|_| ())
 }
 
 fn write_multi_or_queue(
     socket: &mut RtpUdpSocket,
     pending: &mut VecDeque<PendingMultiDatagram>,
     spare: &mut Vec<Vec<u8>>,
+    capacity: usize,
     (path, peer): (Option<usize>, SocketAddr),
     head: &[u8],
     body: &[u8],
@@ -8809,7 +8873,7 @@ fn write_multi_or_queue(
             Err(error) => return Err(error),
         }
     }
-    if pending.len() >= PENDING_SEND_CAPACITY {
+    if pending.len() >= capacity {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "RIST pending-send queue is full",
