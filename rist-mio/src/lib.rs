@@ -32,6 +32,7 @@ mod retry_cadence;
     target_os = "netbsd"
 ))]
 mod send_batch;
+mod sharded_multi;
 mod simple_multi;
 mod simple_receive_bond;
 mod simple_receive_sessions;
@@ -40,6 +41,7 @@ mod simple_rtc_association;
 pub use main_listener::MainMioListenerConfig;
 pub use main_receive_paths::MainReceiverBondPathConfig;
 pub use receive_peer::ReceivePeerId;
+pub use sharded_multi::ShardedMainMultiSender;
 pub use simple_multi::{SimpleMioListenerConfig, SimpleMioMultiSender};
 pub use simple_receive_bond::SimpleReceiverBondPathConfig;
 
@@ -454,6 +456,20 @@ impl RtpUdpSocket {
             return false;
         }
         !self.librist_socket_retries && self.peer.is_none()
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    pub(crate) fn can_batch_single(&self) -> bool {
+        #[cfg(test)]
+        if !self.test_send_errors.is_empty() {
+            return false;
+        }
+        !self.librist_socket_retries
     }
 
     #[cfg(not(unix))]
@@ -4162,6 +4178,13 @@ pub struct MainMioSender {
     pending: VecDeque<PendingDatagram>,
     /// Buffers of sent queued datagrams, reused by the next ones queued.
     spare: Vec<Vec<u8>>,
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    send_batch: send_batch::SendMmsgBatch,
     /// When the SR/echo or keepalive timer is next due: `send_payload`
     /// serves them itself once this has passed (`None`: not armed yet).
     next_timer_at: Option<Instant>,
@@ -4739,6 +4762,13 @@ impl MainMioSender {
             last_reauthentication: None,
             pending: VecDeque::with_capacity(PENDING_SEND_CAPACITY),
             spare: Vec::new(),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd"
+            ))]
+            send_batch: send_batch::SendMmsgBatch::default(),
             next_timer_at: None,
             auto_keepalive: None,
             inline: InlineService::default(),
@@ -5037,6 +5067,187 @@ impl MainMioSender {
             None,
             |_, _| {},
         )
+    }
+
+    /// Sends a batch of media payloads to the peer, coalescing up to 64
+    /// datagrams per `sendmmsg(2)` syscall on Linux/BSD when backpressure
+    /// queuing, pair splitting, and librist retry emulation are inactive.
+    ///
+    /// Returns the number of payloads accepted (sent or queued).
+    pub fn send_payload_batch(
+        &mut self,
+        payloads: &[&[u8]],
+        ntp_timestamp: u64,
+        now: Instant,
+    ) -> io::Result<usize> {
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        ))]
+        if payloads.len() >= 2
+            && self.split_mode == SplitMode::Off
+            && self.socket.can_batch_single()
+        {
+            let peer = self.peer.ok_or_else(no_remote_peer_error)?;
+            if self
+                .next_srp_reauthentication_at()
+                .is_some_and(|at| now >= at)
+            {
+                self.poll_srp_reauthentication(now)?;
+            }
+            self.ensure_srp_authenticated()?;
+            if !self.pending.is_empty() {
+                self.flush_pending()?;
+            }
+            if self.pending.is_empty() {
+                let send_advanced = self.sends_direct_media();
+                let header_len = if self
+                    .advanced
+                    .as_ref()
+                    .is_some_and(AdvancedSender::has_tx_key)
+                {
+                    28
+                } else {
+                    20
+                };
+                if send_advanced
+                    && payloads
+                        .iter()
+                        .any(|payload| payload.len() > MAX_RIST_DATAGRAM_SIZE - header_len)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Advanced payload is too large",
+                    ));
+                }
+                let sockaddr = (self.socket.connected_peer() != Some(peer))
+                    .then(|| nix::sys::socket::SockaddrStorage::from(peer));
+                let arrival_clock = self.arrival_clock;
+                let Self {
+                    core,
+                    advanced,
+                    socket,
+                    pending,
+                    spare,
+                    send_batch,
+                    ..
+                } = self;
+                let mut total_accepted = 0usize;
+                let mut last_error = None;
+                let needed_slots = if send_advanced { 2 } else { 1 };
+                for &payload in payloads {
+                    if !pending.is_empty() {
+                        if !send_batch.is_empty() {
+                            let (accepted, error) = send_batch.flush_single(
+                                socket,
+                                pending,
+                                spare,
+                                PENDING_SEND_CAPACITY,
+                            );
+                            total_accepted += accepted;
+                            if let Some(error) = error {
+                                last_error = Some(error);
+                            }
+                        }
+                        if pending.len() >= PENDING_SEND_CAPACITY {
+                            last_error = Some(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "RIST pending-send queue is full",
+                            ));
+                            break;
+                        }
+                    }
+                    if send_batch.len() + needed_slots > send_batch::SENDMMSG_BATCH_SIZE {
+                        let (accepted, error) =
+                            send_batch.flush_single(socket, pending, spare, PENDING_SEND_CAPACITY);
+                        total_accepted += accepted;
+                        if let Some(error) = error {
+                            last_error = Some(error);
+                        }
+                    }
+                    let original_timestamp = arrival_clock.map(|clock| clock());
+                    if send_advanced {
+                        let (announcement, bytes, meta) = advanced
+                            .as_mut()
+                            .expect("negotiated Direct")
+                            .encode_original(
+                                core,
+                                payload,
+                                ntp_timestamp,
+                                original_timestamp.unwrap_or(ntp_timestamp),
+                                now,
+                                None,
+                            )?;
+                        if pending
+                            .len()
+                            .saturating_add(send_batch.len())
+                            .saturating_add(1)
+                            < PENDING_SEND_CAPACITY
+                        {
+                            if let Some(announcement) = announcement {
+                                send_batch.push_single(
+                                    peer,
+                                    sockaddr,
+                                    &announcement.bytes,
+                                    &[],
+                                    false,
+                                );
+                            }
+                        }
+                        send_batch.push_single(peer, sockaddr, bytes, &[], true);
+                        core.record_primary_bandwidth(now, meta.len);
+                    } else {
+                        core.try_transmit_original(
+                            payload,
+                            ntp_timestamp,
+                            original_timestamp,
+                            now,
+                            None,
+                            None,
+                            |meta, head, body| {
+                                send_batch.push_single(peer, sockaddr, head, body, true);
+                                Ok::<_, io::Error>((meta, true))
+                            },
+                        )?;
+                    }
+                }
+                if !send_batch.is_empty() {
+                    let (accepted, error) =
+                        send_batch.flush_single(socket, pending, spare, PENDING_SEND_CAPACITY);
+                    total_accepted += accepted;
+                    if let Some(error) = error {
+                        last_error = Some(error);
+                    }
+                }
+                if total_accepted > 0 {
+                    self.retry_cadence.observe_original(now);
+                    self.drive_timers(now, ntp_timestamp);
+                    if self.inline.due() {
+                        self.serve_inline(now);
+                    } else if self.retry_cadence.ready(now) {
+                        let _ = self.poll_paced_retries(now, None);
+                    }
+                }
+                return match last_error {
+                    Some(error) if total_accepted == 0 => Err(error),
+                    _ => Ok(total_accepted),
+                };
+            }
+        }
+        let mut accepted = 0usize;
+        for &payload in payloads {
+            match self.send_payload_meta(payload, ntp_timestamp, now) {
+                Ok(_) => accepted += 1,
+                Err(error) if accepted == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(accepted)
     }
 
     /// Stamp original media with the given arrival clock at egress.
