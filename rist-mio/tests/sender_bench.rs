@@ -22,7 +22,7 @@
 //! Environment: `RIST_SENDER_BENCH_PACKETS` (default 200000 per round).
 
 use rist_core::{CongestionControlMode, MainSenderCore, RecoveryConfig};
-use rist_mio::{MainMioMultiSender, MainMioSender};
+use rist_mio::{MainMioMultiSender, MainMioSender, ShardedMainMultiSender};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,6 +140,36 @@ fn sender_path() {
     measure("mio send_payload_meta", |now| {
         std::hint::black_box(sender.send_payload_meta(&PAYLOAD, 0, now).unwrap());
     });
+
+    let (_sink, mut sender) = mio_sender();
+    let batch = [&PAYLOAD[..]; 64];
+    {
+        let start = Instant::now();
+        let mut now = start;
+        for _ in 0..(WARM_PACKETS / 64) {
+            now += GAP * 64;
+            assert_eq!(sender.send_payload_batch(&batch, 0, now).unwrap(), 64);
+        }
+        let batches = (packets() / 64).max(1);
+        let total_packets = batches * 64;
+        let mut best = f64::MAX;
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        for _ in 0..5 {
+            let started = Instant::now();
+            for _ in 0..batches {
+                now += GAP * 64;
+                std::hint::black_box(sender.send_payload_batch(&batch, 0, now).unwrap());
+            }
+            best = best.min(started.elapsed().as_nanos() as f64 / total_packets as f64);
+        }
+        let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+        let cores_per_gbit = best * 1e9 / (1316.0 * 8.0) / 1e9;
+        println!(
+            "SENDER case={:<28} ns_per_packet={best:>8.1} allocs_per_packet={:.3} cores_per_gbit={cores_per_gbit:.3}",
+            "mio send_payload_batch(64)",
+            allocations as f64 / (5 * total_packets) as f64
+        );
+    }
     // END new-api
 }
 
@@ -265,5 +295,37 @@ fn multi_sender_fanout_100() {
     measure_fanout("multi100 Adv+LZ4+AES128", PEERS, |now| {
         adv.send_payload_with(&PAYLOAD, 0, now, |_, _, _, _| {})
             .unwrap()
+    });
+
+    // 4. Sharded multi-core AES-128 Main fan-out (4 shards × 100 peers)
+    let mut sharded4 = ShardedMainMultiSender::bind(local, 0x1122_334a, 1_024, 4).unwrap();
+    sharded4.set_tx_key(PskKey::new(128, secret).unwrap());
+    sharded4.set_recovery_tuning(RecoveryTuning {
+        history_by_time: false,
+        ..RecoveryTuning::librist_like()
+    });
+    for sink in &sinks {
+        sharded4.add_peer(sink.local_addr().unwrap(), 0).unwrap();
+    }
+    measure_fanout("sharded4x100 AES-128 Main", PEERS, |now| {
+        sharded4.send_payload(&PAYLOAD, 0, now).unwrap()
+    });
+
+    // 5. Sharded multi-core AES-128 Main fan-out (8 shards × 200 peers)
+    const PEERS_200: usize = 200;
+    let sinks_200: Vec<UdpSocket> = (0..PEERS_200)
+        .map(|_| UdpSocket::bind(local).unwrap())
+        .collect();
+    let mut sharded8 = ShardedMainMultiSender::bind(local, 0x1122_334c, 1_024, 8).unwrap();
+    sharded8.set_tx_key(PskKey::new(128, secret).unwrap());
+    sharded8.set_recovery_tuning(RecoveryTuning {
+        history_by_time: false,
+        ..RecoveryTuning::librist_like()
+    });
+    for sink in &sinks_200 {
+        sharded8.add_peer(sink.local_addr().unwrap(), 0).unwrap();
+    }
+    measure_fanout("sharded8x200 AES-128 Main", PEERS_200, |now| {
+        sharded8.send_payload(&PAYLOAD, 0, now).unwrap()
     });
 }

@@ -1,8 +1,8 @@
 //! Zero-allocation Linux/BSD `sendmmsg(2)` batching for multi-receiver fan-out.
 
 use super::{
-    is_reported_icmp_error, normalize_udp_send_error, queue_multi_datagram, PendingMultiDatagram,
-    RtpUdpSocket,
+    is_reported_icmp_error, normalize_udp_send_error, queue_datagram, queue_multi_datagram,
+    PendingDatagram, PendingMultiDatagram, RtpUdpSocket,
 };
 use nix::sys::socket::{sendmmsg, MsgFlags, MultiHeaders, SockaddrStorage};
 use std::cell::RefCell;
@@ -119,6 +119,135 @@ impl SendMmsgBatch {
             uses_shared_body,
             counts_as_media,
         });
+    }
+
+    pub(crate) fn push_single(
+        &mut self,
+        peer: SocketAddr,
+        sockaddr: Option<SockaddrStorage>,
+        head: &[u8],
+        body: &[u8],
+        counts_as_media: bool,
+    ) {
+        if self.entries.is_empty() {
+            self.path = None;
+            self.arena.clear();
+            self.addrs.clear();
+        }
+        debug_assert!(self.entries.len() < SENDMMSG_BATCH_SIZE);
+        let head_start = self.arena.len();
+        self.arena.extend_from_slice(head);
+        self.arena.extend_from_slice(body);
+        self.addrs.push(sockaddr);
+        self.entries.push(BatchEntry {
+            peer,
+            head_start,
+            head_len: head.len() + body.len(),
+            uses_shared_body: false,
+            counts_as_media,
+        });
+    }
+
+    /// Flushes all staged single-peer datagrams on `socket` with one
+    /// `sendmmsg(2)` syscall, queuing any unsent tail into `pending` on
+    /// backpressure.
+    pub(crate) fn flush_single(
+        &mut self,
+        socket: &RtpUdpSocket,
+        pending: &mut VecDeque<PendingDatagram>,
+        spare: &mut Vec<Vec<u8>>,
+        capacity: usize,
+    ) -> (usize, Option<io::Error>) {
+        let count = self.entries.len();
+        if count == 0 {
+            return (0, None);
+        }
+        let mut iovecs = [TwoSlices::empty(); SENDMMSG_BATCH_SIZE];
+        for (slot, entry) in iovecs[..count].iter_mut().zip(&self.entries) {
+            let bytes = &self.arena[entry.head_start..entry.head_start + entry.head_len];
+            *slot = TwoSlices::one(bytes);
+        }
+
+        let fd = socket.socket.as_raw_fd();
+        let connected = socket.connected_peer().is_some();
+        let send_once = |headers: &mut MultiHeaders<SockaddrStorage>| {
+            sendmmsg(
+                fd,
+                headers,
+                iovecs[..count].iter(),
+                &self.addrs[..count],
+                [],
+                MsgFlags::empty(),
+            )
+            .map(|results| results.count())
+            .map_err(|errno| normalize_udp_send_error(io::Error::from_raw_os_error(errno as i32)))
+        };
+
+        let send_result = SEND_HEADERS.with(|headers| {
+            let mut headers = headers.borrow_mut();
+            match send_once(&mut headers) {
+                Err(error) if is_reported_icmp_error(&error) => send_once(&mut headers),
+                result => result,
+            }
+        });
+
+        let mut accepted = 0usize;
+        let mut last_error = None;
+        match send_result {
+            Ok(sent) => {
+                for entry in &self.entries[..sent] {
+                    if entry.counts_as_media {
+                        accepted += 1;
+                    }
+                }
+                for entry in &self.entries[sent..] {
+                    if pending.len() >= capacity {
+                        last_error = Some(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "RIST pending-send queue is full",
+                        ));
+                        continue;
+                    }
+                    let bytes = &self.arena[entry.head_start..entry.head_start + entry.head_len];
+                    queue_datagram(pending, spare, entry.peer, bytes, &[]);
+                    if entry.counts_as_media {
+                        accepted += 1;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                for entry in &self.entries {
+                    if pending.len() >= capacity {
+                        last_error = Some(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "RIST pending-send queue is full",
+                        ));
+                        continue;
+                    }
+                    let bytes = &self.arena[entry.head_start..entry.head_start + entry.head_len];
+                    queue_datagram(pending, spare, entry.peer, bytes, &[]);
+                    if entry.counts_as_media {
+                        accepted += 1;
+                    }
+                }
+            }
+            Err(error) if connected && is_reported_icmp_error(&error) => {
+                for entry in &self.entries {
+                    if entry.counts_as_media {
+                        accepted += 1;
+                    }
+                }
+            }
+            Err(error) => {
+                last_error = Some(error);
+            }
+        }
+
+        self.entries.clear();
+        self.addrs.clear();
+        self.arena.clear();
+        self.path = None;
+        (accepted, last_error)
     }
 
     pub(crate) fn push_parts(
