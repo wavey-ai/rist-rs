@@ -1994,14 +1994,13 @@ mod tests {
     fn wrong_passphrase_sessions_get_no_packet_through() {
         const SESSIONS: u32 = 200;
         const PACKETS_PER_SESSION: u32 = 50;
-        let template = PskKey::receiver(128, b"wrongpass").unwrap();
         // One TS packet: the checks read only the headers.
         let payload = ts_payload()[..188].to_vec();
         let mut accepted = 0u32;
         let mut weak = 0u32;
         let mut total = PskReceiveCountersForTest::default();
         for session in 0..SESSIONS {
-            let mut rx = template.fresh_copy();
+            let mut rx = PskKey::receiver(128, b"wrongpass").unwrap();
             let nonce = (0x1000_0001u32.wrapping_mul(session + 1) | 1).to_be_bytes();
             let mut tx = PskKey::from_nonce(128, 0, b"12345678", nonce).unwrap();
             let ssrc = 0x2000_0000 | (session << 1);
