@@ -97,8 +97,8 @@ Hot-path heap allocations once warm: **0 allocs/packet** on single-peer and mult
 
 ```toml
 [dependencies]
-rist-core = { path = "rist-core" }
-rist-mio = { path = "rist-mio" }
+rist-core = "0.2"
+rist-mio = "0.2"
 ```
 
 #### High-Throughput Single Stream (`send_payload_batch` + `recvmmsg`)
@@ -162,7 +162,7 @@ let stats = sender.stats();
 
 ```toml
 [dependencies]
-wavey-rist = { version = "0.1", features = ["tokio", "pure-rust"] }
+wavey-rist = { version = "0.2", features = ["tokio", "pure-rust"] }
 ```
 
 ```rust

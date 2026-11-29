@@ -513,7 +513,7 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 
 [[package]]
 name = "rist-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "rist-interop-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rist-core",
  "rist-mio",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "rist-mio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "mio",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "rist-sys"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "rist-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mio",
  "rist-core",
@@ -794,7 +794,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wavey-rist"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "mio",

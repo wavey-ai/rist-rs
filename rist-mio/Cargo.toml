@@ -5,11 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Mio transport experiments for the pure Rust RIST implementation"
+description = "Nonblocking Mio UDP transport for the pure Rust RIST implementation"
 
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll"] }
-rist-core = { version = "0.1.0", path = "../rist-core" }
+rist-core = { version = "0.2.0", path = "../rist-core" }
 socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(unix)'.dependencies]
