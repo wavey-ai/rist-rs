@@ -1,10 +1,12 @@
 use super::advanced_clock::{capture_clock_tolerance, store_capture_clock, AdvancedCaptureClock};
 use super::*;
 use rist_core::advanced::{
-    advanced_rtp_timestamp, compress_lz4, decompress_lz4, main_keepalive_advertises_advanced,
+    advanced_rtp_timestamp, decompress_lz4, main_keepalive_advertises_advanced,
     AdvancedCompression, AdvancedControl, AdvancedEncapsulation, AdvancedFlowId, AdvancedHeader,
-    AdvancedPacket, AdvancedPsk, AdvancedTimestamp, ADVANCED_CAPABLE, MAIN_ADVANCED_CAPABILITIES,
+    AdvancedPacket, AdvancedPsk, AdvancedTimestamp, Lz4Compressor, ADVANCED_CAPABLE,
+    MAIN_ADVANCED_CAPABILITIES,
 };
+use rist_core::crypto::DecryptVerdict;
 use rist_core::packet::rtcp::{
     decode_compound, encode_echo, Echo, EchoKind, RtcpHeader, RtcpPacket,
 };
@@ -20,6 +22,7 @@ pub(super) struct AdvancedSender {
     flow: AdvancedFlowId,
     datagram: Vec<u8>,
     compress: bool,
+    compressor: Option<Lz4Compressor>,
     compression_scratch: Vec<u8>,
     tx_key: Option<PskKey>,
     next_ctr_iv: u32,
@@ -41,6 +44,7 @@ impl AdvancedSender {
             flow: AdvancedFlowId::new(ports.dst, ports.src, 0),
             datagram: Vec::new(),
             compress: false,
+            compressor: None,
             compression_scratch: Vec::new(),
             tx_key,
             next_ctr_iv: 0,
@@ -62,6 +66,9 @@ impl AdvancedSender {
 
     pub(super) fn set_compression(&mut self, compress: bool) {
         self.compress = compress;
+        if compress && self.compressor.is_none() {
+            self.compressor = Some(Lz4Compressor::new());
+        }
     }
 
     pub(super) fn payload_limit(&self) -> usize {
@@ -108,7 +115,12 @@ impl AdvancedSender {
         header.flow_id = Some(source_port.map_or(self.flow, |source| {
             AdvancedFlowId::new(self.flow.outer(), source.get(), self.flow.sub())
         }));
-        let payload = if self.compress && compress_lz4(payload, &mut self.compression_scratch) {
+        let payload = if self.compress
+            && self
+                .compressor
+                .get_or_insert_with(Lz4Compressor::new)
+                .compress(payload, &mut self.compression_scratch)
+        {
             header.compression = AdvancedCompression::Lz4;
             &self.compression_scratch
         } else {
@@ -413,7 +425,13 @@ impl MainMioSender {
         advanced.native_seen = true;
         let mut retries = Vec::new();
         match control {
-            AdvancedControl::Nack(nack) => {
+            AdvancedControl::Nack(nack)
+                if (nack.media_ssrc & !1) == (advanced.flow_id & !1)
+                    // librist 0.2.20 puts its own protected SSRC in the
+                    // NACK body and its unprotected SSRC in the header.
+                    || (packet.header.ssrc & 1 == 1
+                        && nack.media_ssrc == packet.header.ssrc & !1) =>
+            {
                 let sequences: Vec<_> = nack.sequences().collect();
                 if self.retry_cadence.enabled() {
                     self.enqueue_paced_retries(sequences, now);
@@ -423,6 +441,7 @@ impl MainMioSender {
                     retries = self.send_direct_retries(&packets, now)?;
                 }
             }
+            AdvancedControl::Nack(_) => {}
             AdvancedControl::EchoRequest {
                 requester_ssrc,
                 ntp_timestamp,
@@ -1151,34 +1170,34 @@ impl AdvancedReceiverPeer {
         if self.rx_key.is_none() {
             self.rx_key = core.fresh_advanced_rx_key();
         }
-        let clear = match (packet.header.psk, &mut self.rx_key) {
+        match (packet.header.psk, &mut self.rx_key) {
             (AdvancedPsk::None, Some(key)) => {
                 key.note_clear_dropped();
-                return Err(rist_core::Error::ClearPacketWithPsk);
+                Err(rist_core::Error::ClearPacketWithPsk)
             }
-            (AdvancedPsk::None, None) => {
-                return match packet.header.compression {
-                    AdvancedCompression::None => Ok(packet.payload.to_vec()),
-                    AdvancedCompression::Lz4 => decompress_lz4(packet.payload),
+            (AdvancedPsk::None, None) => match packet.header.compression {
+                AdvancedCompression::None => Ok(packet.payload.to_vec()),
+                AdvancedCompression::Lz4 => decompress_lz4(packet.payload),
+            },
+            (AdvancedPsk::AesCtr { .. }, None) => Err(rist_core::Error::UnsupportedAdvancedPsk(1)),
+            (AdvancedPsk::AesCtr { nonce, iv }, Some(key)) => match packet.header.compression {
+                AdvancedCompression::None => {
+                    key.decrypt_checked_with(nonce, 1, iv, packet.payload, |_| DecryptVerdict::Weak)
                 }
-            }
-            (AdvancedPsk::AesCtr { .. }, None) => {
-                return Err(rist_core::Error::UnsupportedAdvancedPsk(1))
-            }
-            (AdvancedPsk::AesCtr { nonce, iv }, Some(key)) => {
-                key.refuse_latched(nonce)?;
-                match key.decrypt(nonce, 1, iv, packet.payload) {
-                    Ok(clear) => clear,
-                    Err(error) => {
-                        key.note_rejected();
-                        return Err(error);
-                    }
+                AdvancedCompression::Lz4 => {
+                    let mut decompressed = None;
+                    key.decrypt_checked_with(nonce, 1, iv, packet.payload, |clear| {
+                        match decompress_lz4(clear) {
+                            Ok(output) => {
+                                decompressed = Some(output);
+                                DecryptVerdict::Strong
+                            }
+                            Err(_) => DecryptVerdict::Bad,
+                        }
+                    })?;
+                    decompressed.ok_or(rist_core::Error::InvalidAdvancedLz4Block)
                 }
-            }
-        };
-        match packet.header.compression {
-            AdvancedCompression::None => Ok(clear),
-            AdvancedCompression::Lz4 => decompress_lz4(&clear),
+            },
         }
     }
 
@@ -1768,9 +1787,15 @@ impl MainMioReceiver {
                         );
                     }
                     AdvancedControl::FutureNonce { nonce, key_size } => {
+                        if advanced.rx_key.is_none() {
+                            advanced.rx_key = runtime.core.fresh_advanced_rx_key();
+                        }
                         if let Some(key) = &mut advanced.rx_key {
                             if key_size == 0 || u32::from(key_size) == key.key_size().bits() {
-                                key.set_nonce(nonce).map_err(core_to_io_error)?;
+                                // Stage into the future slot without evicting the active
+                                // or previous nonce; rate-limited or latched announcements
+                                // are ignored rather than aborting control dispatch.
+                                let _ = key.prepare_future_nonce(nonce);
                             }
                         }
                     }
