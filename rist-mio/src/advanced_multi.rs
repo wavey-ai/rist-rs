@@ -157,10 +157,10 @@ impl MainMioMultiSender {
                 } else {
                     (native, None)
                 };
+                let pending_capacity = self.pending_capacity();
                 self.enqueue_datagram(&packet.bytes, peer)?;
                 for supplemental in optional.into_iter().chain(std::iter::once(attributes)) {
-                    if self.pending.len().saturating_add(self.peers.len()) >= PENDING_SEND_CAPACITY
-                    {
+                    if self.pending.len().saturating_add(self.peers.len()) >= pending_capacity {
                         break;
                     }
                     self.enqueue_datagram(&supplemental.bytes, peer)?;
@@ -181,9 +181,9 @@ impl MainMioMultiSender {
     }
 
     pub(super) fn send_path_echo(&mut self, peer: usize, now_ntp: u64) -> io::Result<()> {
+        let pending_capacity = self.pending_capacity();
         let runtime = &mut self.peer_runtime[peer];
-        if !runtime.advanced_media(self.peers[peer].addr)
-            || self.pending.len() >= PENDING_SEND_CAPACITY
+        if !runtime.advanced_media(self.peers[peer].addr) || self.pending.len() >= pending_capacity
         {
             return Ok(());
         }

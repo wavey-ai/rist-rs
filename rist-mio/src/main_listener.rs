@@ -246,9 +246,14 @@ impl MainMioMultiSender {
                     .is_some_and(|path| self.listeners.contains_key(&path))
                     && peer_hard_dead(peer, self.recovery_buffer, now)
             })?;
+            let old_key = (self.peer_runtime[slot].path, self.peers[slot].addr);
+            if self.peer_index.get(&old_key) == Some(&slot) {
+                self.peer_index.remove(&old_key);
+            }
             self.retry_cadence.discard_peer(slot);
             self.peers[slot] = MainMioPeer { addr: from, weight };
-            self.peer_runtime[slot] = self.new_peer_runtime(Some(path));
+            self.peer_index.insert((Some(path), from), slot);
+            self.peer_runtime[slot] = self.new_peer_runtime(from, Some(path));
             self.core.peer_history_changed();
             self.selector.set_weight(slot, weight);
             self.next_path_check = None;
