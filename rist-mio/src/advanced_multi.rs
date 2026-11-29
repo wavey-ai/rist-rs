@@ -99,12 +99,24 @@ impl MainMioMultiSender {
             return false;
         };
         advanced.set_compression(enabled);
+        if enabled && self.shared_lz4.is_none() {
+            self.shared_lz4 = Some((
+                rist_core::advanced::Lz4Compressor::new(),
+                Vec::with_capacity(MAX_RIST_DATAGRAM_SIZE),
+            ));
+        }
         true
     }
 
     pub fn set_advanced_compression(&mut self, enabled: bool) {
         if self.advanced_compression.is_some() {
             self.advanced_compression = Some(enabled);
+            if enabled && self.shared_lz4.is_none() {
+                self.shared_lz4 = Some((
+                    rist_core::advanced::Lz4Compressor::new(),
+                    Vec::with_capacity(MAX_RIST_DATAGRAM_SIZE),
+                ));
+            }
             for runtime in &mut self.peer_runtime {
                 if let Some(advanced) = &mut runtime.advanced {
                     advanced.set_compression(enabled);
@@ -347,6 +359,7 @@ impl MainMioMultiSender {
         {
             self.flush_pending()?;
         }
+        let capacity = self.pending_capacity();
         let runtime = &mut self.peer_runtime[peer];
         let destination = self.peers[peer].addr;
         if !runtime.advanced_media(destination) {
@@ -355,6 +368,7 @@ impl MainMioMultiSender {
                 socket,
                 &mut self.pending,
                 &mut self.spare,
+                capacity,
                 (path, destination),
                 &retry.bytes,
                 &[],
@@ -377,6 +391,7 @@ impl MainMioMultiSender {
             socket,
             &mut self.pending,
             &mut self.spare,
+            capacity,
             (path, destination),
             reserved,
             announcement,
@@ -385,6 +400,7 @@ impl MainMioMultiSender {
             socket,
             &mut self.pending,
             &mut self.spare,
+            capacity,
             (path, destination),
             bytes,
             &[],
@@ -413,16 +429,18 @@ pub(super) fn send_announcement_on_path(
     socket: &mut RtpUdpSocket,
     pending: &mut VecDeque<PendingMultiDatagram>,
     spare: &mut Vec<Vec<u8>>,
+    capacity: usize,
     destination: (Option<usize>, SocketAddr),
     reserved: usize,
     announcement: Option<MainControlPacket>,
 ) {
-    if pending.len().saturating_add(reserved) < PENDING_SEND_CAPACITY {
+    if pending.len().saturating_add(reserved) < capacity {
         if let Some(announcement) = announcement {
             let _ = send_multi_or_queue(
                 socket,
                 pending,
                 spare,
+                capacity,
                 destination,
                 &announcement.bytes,
                 &[],

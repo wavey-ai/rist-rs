@@ -3424,6 +3424,18 @@ impl Receiver {
         }
     }
 
+    /// Poll and send due RTCP / NACK feedback across every active receive peer.
+    pub fn poll_all_rtcp(&mut self) -> Result<usize> {
+        let now = Instant::now();
+        let ntp = rist_core::time::ntp_now();
+        match self {
+            Self::Simple(receiver) => Ok(usize::from(
+                receiver.poll_rtcp_and_send(now, ntp)?.is_some(),
+            )),
+            Self::Main(receiver) => Ok(receiver.poll_all_rtcp_and_send(now, ntp)?),
+        }
+    }
+
     pub fn poll_session(&mut self) -> Result<MainSessionPoll> {
         match self {
             Self::Main(receiver) => Ok(receiver.poll_session(Instant::now())),
@@ -3441,6 +3453,26 @@ impl Receiver {
                 .keepalive
                 .map(|packet| packet.bytes.len())),
             Self::Simple(_) => Err(Error::UnsupportedProfile(Profile::Simple)),
+        }
+    }
+
+    /// Poll and send due keepalives across every active receive peer.
+    pub fn poll_all_keepalives(&mut self, mac: [u8; 6]) -> Result<usize> {
+        match self {
+            Self::Main(receiver) => Ok(receiver.poll_keepalive_all(
+                Instant::now(),
+                rist_core::packet::gre::GreKeepalive::librist_default(mac),
+            )?),
+            Self::Simple(_) => Err(Error::UnsupportedProfile(Profile::Simple)),
+        }
+    }
+
+    /// Evict unbonded Main/Advanced receive peers that have been idle for at
+    /// least `idle`.
+    pub fn evict_idle_peers(&mut self, idle: Duration) -> usize {
+        match self {
+            Self::Main(receiver) => receiver.evict_idle_peers(Instant::now(), idle),
+            Self::Simple(_) => 0,
         }
     }
 

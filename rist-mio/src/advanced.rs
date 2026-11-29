@@ -71,6 +71,10 @@ impl AdvancedSender {
         }
     }
 
+    pub(super) fn compression_enabled(&self) -> bool {
+        self.compress
+    }
+
     pub(super) fn payload_limit(&self) -> usize {
         MAX_RIST_DATAGRAM_SIZE - if self.has_tx_key() { 28 } else { 20 }
     }
@@ -105,24 +109,44 @@ impl AdvancedSender {
 
     pub(super) fn encode_media(
         &mut self,
+        meta: MainPacketMeta,
+        timestamp: u32,
+        payload: &[u8],
+        source_port: Option<NonZeroU16>,
+    ) -> io::Result<(Option<MainControlPacket>, &[u8], MainPacketMeta)> {
+        self.encode_media_with_precompressed(meta, timestamp, payload, source_port, None)
+    }
+
+    pub(super) fn encode_media_with_precompressed(
+        &mut self,
         mut meta: MainPacketMeta,
         timestamp: u32,
         payload: &[u8],
         source_port: Option<NonZeroU16>,
+        precompressed: Option<Option<&[u8]>>,
     ) -> io::Result<(Option<MainControlPacket>, &[u8], MainPacketMeta)> {
         let mut header = AdvancedHeader::direct(meta.rtp_sequence, timestamp, self.flow_id);
         header.retransmit = meta.retry;
         header.flow_id = Some(source_port.map_or(self.flow, |source| {
             AdvancedFlowId::new(self.flow.outer(), source.get(), self.flow.sub())
         }));
-        let payload = if self.compress
-            && self
-                .compressor
-                .get_or_insert_with(Lz4Compressor::new)
-                .compress(payload, &mut self.compression_scratch)
-        {
-            header.compression = AdvancedCompression::Lz4;
-            &self.compression_scratch
+        let payload = if self.compress {
+            match precompressed {
+                Some(Some(compressed)) => {
+                    header.compression = AdvancedCompression::Lz4;
+                    compressed
+                }
+                Some(None) => payload,
+                None if self
+                    .compressor
+                    .get_or_insert_with(Lz4Compressor::new)
+                    .compress(payload, &mut self.compression_scratch) =>
+                {
+                    header.compression = AdvancedCompression::Lz4;
+                    &self.compression_scratch
+                }
+                None => payload,
+            }
         } else {
             payload
         };
