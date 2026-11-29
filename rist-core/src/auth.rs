@@ -3349,8 +3349,8 @@ mod tests {
         let mut auth = EapSrpAuthenticatorSession::new(store)
             .with_initial_identifier(19)
             .with_eap_version(EAPOL_VERSION_4);
-        let mut client = EapSrpClientSession::new("rist", b"mainprofile")
-            .with_eap_version(EAPOL_VERSION_3);
+        let mut client =
+            EapSrpClientSession::new("rist", b"mainprofile").with_eap_version(EAPOL_VERSION_3);
 
         // Inject a bogus v4 EAPOL frame of unknown type into both sides before auth.
         let bogus_v4 = EapolFrame {
