@@ -337,9 +337,16 @@ fn wall_packet_time(source_ntp: u64, (now_ntp, now): (u64, Instant)) -> Option<I
     }
 }
 
+const RTP_DRIFT_WINDOW: Duration = Duration::from_secs(1);
+const RTP_DRIFT_MAX_SLEW_NS: i64 = 500_000;
+const RTP_DRIFT_MIN_SAMPLES: u32 = 8;
+
 #[derive(Default)]
 pub(super) struct RtpClock {
     anchor: Option<(u32, Instant)>,
+    window_start: Option<Instant>,
+    window_min_offset_ns: i64,
+    window_samples: u32,
 }
 
 impl RtpClock {
@@ -349,16 +356,19 @@ impl RtpClock {
         buffer: Duration,
         advance: bool,
     ) -> Instant {
-        let Some((timestamp, source_at)) = self.anchor else {
+        let Some((timestamp, mut source_at)) = self.anchor else {
             if advance {
                 self.anchor = Some((media.timestamp, media.arrived_at));
+                self.window_start = Some(media.arrived_at);
+                self.window_min_offset_ns = i64::MAX;
+                self.window_samples = 0;
             }
             return media.arrived_at;
         };
         let delta = media.timestamp.wrapping_sub(timestamp) as i32;
         let distance =
             Duration::from_nanos(u64::from(delta.unsigned_abs()) * 1_000_000_000 / MPEGTS_CLOCK_HZ);
-        let mapped = if delta < 0 {
+        let mut mapped = if delta < 0 {
             source_at.checked_sub(distance)
         } else {
             source_at.checked_add(distance)
@@ -368,12 +378,57 @@ impl RtpClock {
         if advance && jump > buffer.saturating_mul(2).max(Duration::from_secs(1)) {
             // A discontinuous source clock starts a new arrival anchor.
             self.anchor = Some((media.timestamp, media.arrived_at));
+            self.window_start = Some(media.arrived_at);
+            self.window_min_offset_ns = i64::MAX;
+            self.window_samples = 0;
             return media.arrived_at;
         }
-        if advance && delta >= 1 << 30 {
-            self.anchor = Some((media.timestamp, mapped));
+        if advance {
+            // Track the minimum arrival-vs-mapped offset over 1-second windows.
+            // Queuing jitter is strictly positive delay, so the window minimum
+            // isolates true crystal clock skew and slews the anchor gently
+            // without chasing short-term jitter bursts.
+            let offset_ns = signed_instant_diff_ns(media.arrived_at, mapped);
+            self.window_min_offset_ns = self.window_min_offset_ns.min(offset_ns);
+            self.window_samples = self.window_samples.saturating_add(1);
+            let window_start = *self.window_start.get_or_insert(media.arrived_at);
+            if media.arrived_at.saturating_duration_since(window_start) >= RTP_DRIFT_WINDOW {
+                if self.window_samples >= RTP_DRIFT_MIN_SAMPLES {
+                    let slew_ns = (self.window_min_offset_ns / 8)
+                        .clamp(-RTP_DRIFT_MAX_SLEW_NS, RTP_DRIFT_MAX_SLEW_NS);
+                    if slew_ns != 0 {
+                        source_at = shift_instant_ns(source_at, slew_ns);
+                        mapped = shift_instant_ns(mapped, slew_ns);
+                        self.anchor = Some((timestamp, source_at));
+                    }
+                }
+                self.window_start = Some(media.arrived_at);
+                self.window_min_offset_ns = i64::MAX;
+                self.window_samples = 0;
+            }
+            if delta >= 1 << 30 {
+                self.anchor = Some((media.timestamp, mapped));
+            }
         }
         mapped
+    }
+}
+
+fn signed_instant_diff_ns(later: Instant, earlier: Instant) -> i64 {
+    if later >= earlier {
+        i64::try_from(later.duration_since(earlier).as_nanos()).unwrap_or(i64::MAX)
+    } else {
+        let mag = i64::try_from(earlier.duration_since(later).as_nanos()).unwrap_or(i64::MAX);
+        -mag
+    }
+}
+
+fn shift_instant_ns(instant: Instant, delta_ns: i64) -> Instant {
+    let magnitude = Duration::from_nanos(delta_ns.unsigned_abs());
+    if delta_ns >= 0 {
+        instant.checked_add(magnitude).unwrap_or(instant)
+    } else {
+        instant.checked_sub(magnitude).unwrap_or(instant)
     }
 }
 
@@ -957,5 +1012,71 @@ mod tests {
             }
         }
         assert_eq!(receiver.next_output_deadline(), None);
+    }
+
+    #[test]
+    fn rtp_clock_tracks_persistent_crystal_drift_without_chasing_jitter() {
+        // Simulate 1 full hour (3,600 s) at 10 packets/s with ±50 ppm crystal
+        // skew (180 ms raw drift per hour, 6x a 30 ms playout buffer) plus
+        // periodic 20 ms network queuing jitter bursts.
+        let buffer = Duration::from_millis(30);
+        for drift_ppm in [50_i64, -50_i64] {
+            let mut clock = RtpClock::default();
+            let start = Instant::now();
+            let mut max_steady_error = Duration::ZERO;
+            let step_ms = 100u64;
+            for step in 0..36_000u64 {
+                let true_elapsed_ns = step * step_ms * 1_000_000;
+                // Receiver arrival time drifts relative to sender's 90 kHz clock.
+                let skew_ns =
+                    (i128::from(true_elapsed_ns) * i128::from(drift_ppm) / 1_000_000) as i64;
+                // Add 20 ms queuing jitter on 40% of packets; 60% arrive on-time.
+                let jitter_ns = if step % 5 < 2 { 20_000_000 } else { 0 };
+                let arrived_ns = (true_elapsed_ns as i64 + skew_ns + jitter_ns).max(0) as u64;
+                let arrived_at = start + Duration::from_nanos(arrived_ns);
+                let rtp_ts = ((step * step_ms * MPEGTS_CLOCK_HZ) / 1_000) as u32;
+                let media = RtpMediaMetadata {
+                    flow_id: 2,
+                    timestamp: rtp_ts,
+                    virtual_ports: VirtualPorts::default(),
+                    bonded: false,
+                    arrived_at,
+                };
+                let source_at = clock.source_time(media, buffer, true);
+                // Measure baseline error on unjittered packets once settled
+                // (even when packet 0 arrived with a 20 ms jitter spike).
+                if step >= 600 && jitter_ns == 0 {
+                    let error = source_at.max(arrived_at) - source_at.min(arrived_at);
+                    max_steady_error = max_steady_error.max(error);
+                }
+            }
+            assert!(
+                max_steady_error < Duration::from_millis(1),
+                "drift {drift_ppm} ppm caused {max_steady_error:?} residual error after 1h"
+            );
+        }
+
+        // With 0 ppm drift and heavy 25 ms jitter spikes, the minimum-delay
+        // tracker must not chase jitter.
+        let mut clock = RtpClock::default();
+        let start = Instant::now();
+        for step in 0..200u64 {
+            let elapsed_ns = step * 100_000_000;
+            let jitter_ns = if step % 3 == 1 { 25_000_000 } else { 0 };
+            let media = RtpMediaMetadata {
+                flow_id: 2,
+                timestamp: ((step * 100 * MPEGTS_CLOCK_HZ) / 1_000) as u32,
+                virtual_ports: VirtualPorts::default(),
+                bonded: false,
+                arrived_at: start + Duration::from_nanos(elapsed_ns + jitter_ns),
+            };
+            let source_at = clock.source_time(media, buffer, true);
+            let expected = start + Duration::from_nanos(elapsed_ns);
+            let diff = source_at.max(expected) - source_at.min(expected);
+            assert!(
+                diff <= Duration::from_micros(2),
+                "jitter spike shifted source timeline by {diff:?}"
+            );
+        }
     }
 }
