@@ -660,6 +660,7 @@ pub(super) struct AdvancedReceiverPeer {
     last_media: Option<AdvancedMediaMetadata>,
     flow_attributes: Option<Vec<u8>>,
     rx_key: Option<PskKey>,
+    decrypt_scratch: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1210,15 +1211,20 @@ impl AdvancedReceiverPeer {
                 }
                 AdvancedCompression::Lz4 => {
                     let mut decompressed = None;
-                    key.decrypt_checked_with(nonce, 1, iv, packet.payload, |clear| {
-                        match decompress_lz4(clear) {
+                    key.decrypt_checked_into(
+                        nonce,
+                        1,
+                        iv,
+                        packet.payload,
+                        &mut self.decrypt_scratch,
+                        |clear| match decompress_lz4(clear) {
                             Ok(output) => {
                                 decompressed = Some(output);
                                 DecryptVerdict::Strong
                             }
                             Err(_) => DecryptVerdict::Bad,
-                        }
-                    })?;
+                        },
+                    )?;
                     decompressed.ok_or(rist_core::Error::InvalidAdvancedLz4Block)
                 }
             },

@@ -5,12 +5,18 @@ use super::{
     RtpUdpSocket,
 };
 use nix::sys::socket::{sendmmsg, MsgFlags, MultiHeaders, SockaddrStorage};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 
 pub(crate) const SENDMMSG_BATCH_SIZE: usize = 64;
+
+thread_local! {
+    static SEND_HEADERS: RefCell<MultiHeaders<SockaddrStorage>> =
+        RefCell::new(MultiHeaders::preallocate(SENDMMSG_BATCH_SIZE, None));
+}
 
 #[derive(Clone, Copy)]
 struct TwoSlices<'a> {
@@ -57,7 +63,6 @@ struct BatchEntry {
 }
 
 pub(crate) struct SendMmsgBatch {
-    headers: MultiHeaders<SockaddrStorage>,
     addrs: Vec<Option<SockaddrStorage>>,
     arena: Vec<u8>,
     entries: Vec<BatchEntry>,
@@ -67,7 +72,6 @@ pub(crate) struct SendMmsgBatch {
 impl Default for SendMmsgBatch {
     fn default() -> Self {
         Self {
-            headers: MultiHeaders::preallocate(SENDMMSG_BATCH_SIZE, None),
             addrs: Vec::with_capacity(SENDMMSG_BATCH_SIZE),
             arena: Vec::new(),
             entries: Vec::with_capacity(SENDMMSG_BATCH_SIZE),
@@ -189,10 +193,13 @@ impl SendMmsgBatch {
             .map(|results| results.count())
             .map_err(|errno| normalize_udp_send_error(io::Error::from_raw_os_error(errno as i32)))
         };
-        let result = match send_once(&mut self.headers) {
-            Err(error) if is_reported_icmp_error(&error) => send_once(&mut self.headers),
-            result => result,
-        };
+        let result = SEND_HEADERS.with(|headers| {
+            let mut headers = headers.borrow_mut();
+            match send_once(&mut headers) {
+                Err(error) if is_reported_icmp_error(&error) => send_once(&mut headers),
+                result => result,
+            }
+        });
         self.addrs.clear();
         match result {
             Ok(sent) => {
@@ -249,10 +256,13 @@ impl SendMmsgBatch {
             .map_err(|errno| normalize_udp_send_error(io::Error::from_raw_os_error(errno as i32)))
         };
 
-        let send_result = match send_once(&mut self.headers) {
-            Err(error) if is_reported_icmp_error(&error) => send_once(&mut self.headers),
-            result => result,
-        };
+        let send_result = SEND_HEADERS.with(|headers| {
+            let mut headers = headers.borrow_mut();
+            match send_once(&mut headers) {
+                Err(error) if is_reported_icmp_error(&error) => send_once(&mut headers),
+                result => result,
+            }
+        });
 
         let mut accepted = 0usize;
         let mut last_error = None;

@@ -214,6 +214,12 @@ impl ExpandedAesKey {
         }
     }
 
+    fn apply_into(&self, gre_version: u8, sequence: u32, input: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(input);
+        self.apply_in_place(gre_version, sequence, out);
+    }
+
     fn apply_copy(&self, gre_version: u8, sequence: u32, input: &[u8]) -> Vec<u8> {
         let mut out = input.to_vec();
         self.apply_in_place(gre_version, sequence, &mut out);
@@ -705,6 +711,73 @@ impl PskKey {
             .apply_copy(gre_version, sequence, input))
     }
 
+    /// Decrypts `input` under `nonce` into `out` and checks the plaintext with
+    /// `check` before promoting an unknown `nonce` into the active receive slot.
+    ///
+    /// Unknown nonces that fail `check` (or are ignored) are latched/recorded
+    /// without evicting the active or previous nonce's derived AES key.
+    /// Reusing `out` across packets avoids per-packet heap allocations.
+    pub fn decrypt_checked_into<F>(
+        &mut self,
+        nonce: [u8; 4],
+        gre_version: u8,
+        sequence: u32,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        check: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&[u8]) -> DecryptVerdict,
+    {
+        if nonce == [0; 4] {
+            self.note_rejected();
+            return Err(Error::InvalidPskNonce);
+        }
+        self.refuse_latched(nonce)?;
+        let candidate = if self.previous_nonce == Some(nonce) {
+            let key = self
+                .previous_aes_key
+                .0
+                .as_ref()
+                .ok_or(Error::InvalidPskNonce)?;
+            key.apply_into(gre_version, sequence, input, out);
+            None
+        } else if self.nonce == nonce && self.aes_key.is_derived() {
+            let key = self.aes_key.0.as_ref().ok_or(Error::InvalidPskNonce)?;
+            key.apply_into(gre_version, sequence, input, out);
+            None
+        } else if self.future_nonce == Some(nonce) && self.future_aes_key.is_derived() {
+            let key = self
+                .future_aes_key
+                .0
+                .as_ref()
+                .ok_or(Error::InvalidPskNonce)?
+                .clone();
+            key.apply_into(gre_version, sequence, input, out);
+            Some(key)
+        } else {
+            if let Err(error) = self.charge_receive_rekey() {
+                self.note_rejected();
+                return Err(error);
+            }
+            let key = ExpandedAesKey::derive(self.key_size, &self.password, &nonce);
+            key.apply_into(gre_version, sequence, input, out);
+            Some(key)
+        };
+        let verdict = check(out);
+        self.record_verdict(nonce, verdict);
+        match verdict {
+            DecryptVerdict::Strong | DecryptVerdict::Weak => {
+                if let Some(key) = candidate {
+                    self.install_receive_nonce(nonce, key);
+                }
+                Ok(())
+            }
+            DecryptVerdict::Ignore => Err(Error::PskPacketIgnored),
+            DecryptVerdict::Bad => Err(Error::PskCheckFailed),
+        }
+    }
+
     /// Decrypts `input` under `nonce` and checks the plaintext with `check`
     /// before promoting an unknown `nonce` into the active receive slot.
     ///
@@ -721,51 +794,9 @@ impl PskKey {
     where
         F: FnOnce(&[u8]) -> DecryptVerdict,
     {
-        if nonce == [0; 4] {
-            self.note_rejected();
-            return Err(Error::InvalidPskNonce);
-        }
-        self.refuse_latched(nonce)?;
-        let (out, candidate) = if self.previous_nonce == Some(nonce) {
-            let key = self
-                .previous_aes_key
-                .0
-                .as_ref()
-                .ok_or(Error::InvalidPskNonce)?;
-            (key.apply_copy(gre_version, sequence, input), None)
-        } else if self.nonce == nonce && self.aes_key.is_derived() {
-            let key = self.aes_key.0.as_ref().ok_or(Error::InvalidPskNonce)?;
-            (key.apply_copy(gre_version, sequence, input), None)
-        } else if self.future_nonce == Some(nonce) && self.future_aes_key.is_derived() {
-            let key = self
-                .future_aes_key
-                .0
-                .as_ref()
-                .ok_or(Error::InvalidPskNonce)?
-                .clone();
-            let out = key.apply_copy(gre_version, sequence, input);
-            (out, Some(key))
-        } else {
-            if let Err(error) = self.charge_receive_rekey() {
-                self.note_rejected();
-                return Err(error);
-            }
-            let key = ExpandedAesKey::derive(self.key_size, &self.password, &nonce);
-            let out = key.apply_copy(gre_version, sequence, input);
-            (out, Some(key))
-        };
-        let verdict = check(&out);
-        self.record_verdict(nonce, verdict);
-        match verdict {
-            DecryptVerdict::Strong | DecryptVerdict::Weak => {
-                if let Some(key) = candidate {
-                    self.install_receive_nonce(nonce, key);
-                }
-                Ok(out)
-            }
-            DecryptVerdict::Ignore => Err(Error::PskPacketIgnored),
-            DecryptVerdict::Bad => Err(Error::PskCheckFailed),
-        }
+        let mut out = Vec::with_capacity(input.len());
+        self.decrypt_checked_into(nonce, gre_version, sequence, input, &mut out, check)?;
+        Ok(out)
     }
 
     /// Packets this key encrypts under one nonce before it renews it:

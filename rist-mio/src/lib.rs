@@ -17,6 +17,13 @@ pub use advanced::AdvancedMediaMetadata;
 mod pairing;
 mod playout_reanchor;
 mod receive_peer;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd"
+))]
+mod recv_batch;
 mod retry_cadence;
 #[cfg(any(
     target_os = "linux",
@@ -67,12 +74,12 @@ use rist_core::packet::rtp::{encode_packet, RtpHeader, RtpPacket};
 use rist_core::pairing::{MergeMode, SplitMode};
 use rist_core::time::ntp_now;
 use rist_core::{
-    packet::rtcp::NackMode, CongestionControlMode, FeedbackOutcome, MainControlPacket,
-    MainOutboundPacket, MainPacket, MainPacketMeta, MainReceiverCore, MainReceiverFeedback,
-    MainSenderCore, MainSenderPeerState, MainSessionConfig, MainSessionPoll, MainSessionTimers,
-    OutboundPacket, ReceivedPayload, ReceiverStats, RecoveryConfig, RecoveryTuning,
-    SenderHistoryRtt, SenderStats, SimpleReceiverCore, SimpleSenderCore, SrpCredentialStore,
-    VirtualPorts, WeightedPeerSelector,
+    packet::rtcp::NackMode, CongestionControlMode, DecodedMainPacket, FeedbackOutcome,
+    MainControlPacket, MainOutboundPacket, MainPacket, MainPacketMeta, MainReceiverCore,
+    MainReceiverFeedback, MainSenderCore, MainSenderPeerState, MainSessionConfig, MainSessionPoll,
+    MainSessionTimers, OutboundPacket, ReceivedPayload, ReceiverStats, RecoveryConfig,
+    RecoveryTuning, SenderHistoryRtt, SenderStats, SimpleReceiverCore, SimpleSenderCore,
+    SrpCredentialStore, VirtualPorts, WeightedPeerSelector,
 };
 use simple_receive_bond::{SimpleBondAddr, SimpleReceiverBond};
 use simple_rtc_association::{
@@ -253,6 +260,13 @@ pub struct RtpUdpSocket {
     next_sequence: u16,
     ssrc: u32,
     receive_scratch: Vec<u8>,
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    recv_batch: Option<Box<recv_batch::RecvMmsgRing>>,
     #[cfg(not(unix))]
     send_scratch: Vec<u8>,
     librist_socket_retries: bool,
@@ -307,6 +321,13 @@ impl RtpUdpSocket {
             next_sequence: 0,
             ssrc: ssrc & !1,
             receive_scratch: vec![0u8; SAFE_RECEIVE_CAPACITY],
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd"
+            ))]
+            recv_batch: None,
             #[cfg(not(unix))]
             send_scratch: Vec::new(),
             librist_socket_retries: false,
@@ -678,7 +699,99 @@ impl RtpUdpSocket {
         Ok(received.map(|(from, len)| (from, &buf[..len])))
     }
 
+    /// Enables or disables batched UDP reads (`recvmmsg(2)` on Linux/BSD).
+    /// Callers using edge-triggered `mio::Poll` with batching enabled should
+    /// check [`Self::has_buffered_datagrams`] before waiting for readiness.
+    pub fn set_recv_batching(&mut self, enabled: bool) {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        ))]
+        {
+            if enabled {
+                self.recv_batch
+                    .get_or_insert_with(|| Box::new(recv_batch::RecvMmsgRing::new()));
+            } else {
+                self.recv_batch = None;
+            }
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )))]
+        let _ = enabled;
+    }
+
+    /// Returns whether batched UDP reads are enabled on this socket.
+    pub fn recv_batching_enabled(&self) -> bool {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        ))]
+        {
+            self.recv_batch.is_some()
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )))]
+        {
+            false
+        }
+    }
+
+    /// Returns whether datagrams already read by a `recvmmsg(2)` batch are
+    /// waiting to be consumed from this socket's user-space ring.
+    pub fn has_buffered_datagrams(&self) -> bool {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        ))]
+        {
+            self.recv_batch
+                .as_deref()
+                .is_some_and(recv_batch::RecvMmsgRing::has_buffered)
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )))]
+        {
+            false
+        }
+    }
+
     fn recv_datagram_len(&mut self, buf: &mut [u8]) -> io::Result<Option<(SocketAddr, usize)>> {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        ))]
+        {
+            use std::os::fd::AsRawFd;
+            let Self {
+                socket,
+                peer,
+                recv_batch,
+                ..
+            } = self;
+            if let Some(ring) = recv_batch.as_deref_mut() {
+                return ring.recv_into(socket.as_raw_fd(), *peer, buf);
+            }
+        }
         if buf.len() >= SAFE_RECEIVE_CAPACITY {
             return match self.socket.recv_from(buf) {
                 Ok((len, from)) if len > MAX_RIST_DATAGRAM_SIZE => Err(io::Error::new(
@@ -2818,12 +2931,37 @@ impl SimpleMioReceiver {
             }
             return Err(error);
         }
+        if self.rtp_socket.recv_batching_enabled() {
+            rtp.set_recv_batching(true);
+            rtcp.set_recv_batching(true);
+        }
         self.bonded_listeners.push(SimpleBondedListener {
             rtp,
             rtcp,
             priority: recovery_priority,
         });
         Ok(bound)
+    }
+
+    /// Enables or disables batched UDP reads (`recvmmsg(2)` on Linux/BSD) on
+    /// all receive sockets owned by this receiver.
+    pub fn set_recv_batching(&mut self, enabled: bool) {
+        self.rtp_socket.set_recv_batching(enabled);
+        self.rtcp_socket.set_recv_batching(enabled);
+        for listener in &mut self.bonded_listeners {
+            listener.rtp.set_recv_batching(enabled);
+            listener.rtcp.set_recv_batching(enabled);
+        }
+    }
+
+    /// Returns whether any receive socket holds datagrams already read by a
+    /// `recvmmsg(2)` batch.
+    pub fn has_buffered_datagrams(&self) -> bool {
+        self.rtp_socket.has_buffered_datagrams()
+            || self.rtcp_socket.has_buffered_datagrams()
+            || self.bonded_listeners.iter().any(|listener| {
+                listener.rtp.has_buffered_datagrams() || listener.rtcp.has_buffered_datagrams()
+            })
     }
 
     fn enable_primary_bond(&mut self, priority: u32) -> io::Result<()> {
@@ -9297,6 +9435,7 @@ pub struct MainMioReceiver {
     bonded_peers: HashMap<SocketAddr, u32>,
     max_peers: usize,
     reflector: bool,
+    decrypt_scratch: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -9892,6 +10031,7 @@ impl MainMioReceiver {
             bonded_peers: HashMap::new(),
             max_peers: DEFAULT_MAIN_PEER_CAPACITY,
             reflector: false,
+            decrypt_scratch: Vec::new(),
         })
     }
 
@@ -9934,6 +10074,7 @@ impl MainMioReceiver {
             bonded_peers: HashMap::new(),
             max_peers: DEFAULT_MAIN_PEER_CAPACITY,
             reflector: false,
+            decrypt_scratch: Vec::new(),
         })
     }
 
@@ -9978,6 +10119,7 @@ impl MainMioReceiver {
             bonded_peers: HashMap::new(),
             max_peers: 1,
             reflector: false,
+            decrypt_scratch: Vec::new(),
         })
     }
 
@@ -10031,11 +10173,33 @@ impl MainMioReceiver {
                 registration.interests,
             )?;
         }
+        if self.socket.recv_batching_enabled() {
+            socket.set_recv_batching(true);
+        }
         self.bonded_listeners.push((socket, recovery_priority));
         // A registered librist listener occupies a peer ID before its children.
         self.last_advanced_peer_id = self.last_advanced_peer_id.wrapping_add(1);
         self.primary_bond_priority.get_or_insert(0);
         Ok(bound)
+    }
+
+    /// Enables or disables batched UDP reads (`recvmmsg(2)` on Linux/BSD) on
+    /// all receive sockets owned by this receiver.
+    pub fn set_recv_batching(&mut self, enabled: bool) {
+        self.socket.set_recv_batching(enabled);
+        for (socket, _) in &mut self.bonded_listeners {
+            socket.set_recv_batching(enabled);
+        }
+    }
+
+    /// Returns whether any receive socket holds datagrams already read by a
+    /// `recvmmsg(2)` batch.
+    pub fn has_buffered_datagrams(&self) -> bool {
+        self.socket.has_buffered_datagrams()
+            || self
+                .bonded_listeners
+                .iter()
+                .any(|(socket, _)| socket.has_buffered_datagrams())
     }
 
     pub fn listener_addrs(&self) -> io::Result<Vec<SocketAddr>> {
@@ -10837,8 +11001,28 @@ impl MainMioReceiver {
         &mut self,
         path: MainReceiverPath,
         datagram: &[u8],
+        output: PairOutput<'_>,
+        advanced_outer: Option<AdvancedHeader>,
+    ) -> io::Result<Option<MainReceiverEvent>> {
+        let mut decrypt_scratch = std::mem::take(&mut self.decrypt_scratch);
+        let result = self.handle_main_datagram_with_scratch(
+            path,
+            datagram,
+            output,
+            advanced_outer,
+            &mut decrypt_scratch,
+        );
+        self.decrypt_scratch = decrypt_scratch;
+        result
+    }
+
+    fn handle_main_datagram_with_scratch(
+        &mut self,
+        path: MainReceiverPath,
+        datagram: &[u8],
         mut output: PairOutput<'_>,
         advanced_outer: Option<AdvancedHeader>,
+        decrypt_scratch: &mut Vec<u8>,
     ) -> io::Result<Option<MainReceiverEvent>> {
         let from = path.peer;
         let configured =
@@ -11026,11 +11210,108 @@ impl MainMioReceiver {
                 );
             }
         }
-        let packet = runtime
+        let decoded = runtime
             .core
-            .decode_datagram(datagram)
+            .decode_datagram_into(datagram, decrypt_scratch)
             .map_err(core_to_io_error)?;
         let now = Instant::now();
+        let packet = match decoded {
+            DecodedMainPacket::Reduced(packet) => {
+                if !receiver_runtime_authenticated(runtime) {
+                    return Ok(Some(MainReceiverEvent::Unhandled {
+                        from,
+                        packet: MainPacket::Reduced(packet.into_owned()),
+                    }));
+                }
+                if looks_like_rtcp(packet.payload) {
+                    return self.handle_receiver_rtcp(
+                        path,
+                        packet.reduced,
+                        packet.payload,
+                        advanced_outer,
+                        now,
+                    );
+                }
+                let ports = VirtualPorts {
+                    src: packet.reduced.src_port,
+                    dst: packet.reduced.dst_port,
+                };
+                if !output.capture_rtp_with_clock(
+                    source,
+                    Some(ports),
+                    packet.payload,
+                    |flow, rtc| {
+                        main_receive_clock::packet_report(
+                            self.mixed_bond_clocks.as_ref().filter(|_| bonded),
+                            path_mode,
+                            flow,
+                            rtc,
+                            &runtime.core,
+                        )
+                    },
+                )? {
+                    return Ok(None);
+                }
+                let Some(MainReceivedMedia {
+                    flow_id,
+                    payload,
+                    epoch,
+                    discontinuity,
+                    new_leg,
+                    switched_framing,
+                }) = runtime.accept_main_media(
+                    packet.reduced,
+                    packet.payload,
+                    now,
+                    bonded.then_some(&mut self.core),
+                    &mut self.receive_epochs,
+                    self.advanced,
+                )?
+                else {
+                    return Ok(None);
+                };
+                source.receive_epoch = epoch;
+                output.set_receive_source(source);
+                self.last_peer = Some(path);
+                runtime.timers.observe_peer_activity(now);
+                let refresh_buffer = runtime.activate_pending_buffer_offer(now) && bonded;
+                let pair_split_advertised = runtime.pair_split_advertised;
+                if switched_framing {
+                    self.retire_unused_receive_epochs(now, false);
+                }
+                if bonded && new_leg {
+                    if let Some(clocks) = self
+                        .mixed_bond_clocks
+                        .as_mut()
+                        .filter(|_| path_mode != rist_core::TimingMode::Rtc)
+                    {
+                        clocks.observe_source_media(flow_id, now, timing_capacity);
+                    }
+                    self.note_configured_bond_window(path, flow_id, now);
+                }
+                if self.advanced && new_leg {
+                    self.receive_epochs
+                        .revoke_provisional_for_main_flow(path, flow_id, bonded);
+                }
+                if discontinuity {
+                    self.retained_main_discontinuity(path, flow_id, epoch, bonded);
+                    output.set_sequence_discontinuity();
+                }
+                if refresh_buffer {
+                    self.refresh_bonded_buffer(now);
+                }
+                return reduced_payload_event(
+                    &mut self.pair_merge,
+                    source,
+                    ports,
+                    packet.payload,
+                    payload,
+                    pair_split_advertised,
+                    output,
+                );
+            }
+            DecodedMainPacket::Other(packet) => packet,
+        };
         let mut completed_authentication = false;
         let mut refresh_buffer = false;
         let event = match packet {
@@ -11092,93 +11373,8 @@ impl MainMioReceiver {
             packet if !receiver_runtime_authenticated(runtime) => {
                 return Ok(Some(MainReceiverEvent::Unhandled { from, packet }));
             }
-            MainPacket::Reduced(packet) if looks_like_rtcp(&packet.payload) => {
-                return self.handle_receiver_rtcp(
-                    path,
-                    packet.reduced,
-                    &packet.payload,
-                    advanced_outer,
-                    now,
-                );
-            }
-            MainPacket::Reduced(packet) => {
-                let ports = VirtualPorts {
-                    src: packet.reduced.src_port,
-                    dst: packet.reduced.dst_port,
-                };
-                if !output.capture_rtp_with_clock(
-                    source,
-                    Some(ports),
-                    &packet.payload,
-                    |flow, rtc| {
-                        main_receive_clock::packet_report(
-                            self.mixed_bond_clocks.as_ref().filter(|_| bonded),
-                            path_mode,
-                            flow,
-                            rtc,
-                            &runtime.core,
-                        )
-                    },
-                )? {
-                    return Ok(None);
-                }
-                let Some(MainReceivedMedia {
-                    flow_id,
-                    payload,
-                    epoch,
-                    discontinuity,
-                    new_leg,
-                    switched_framing,
-                }) = runtime.accept_main_media(
-                    packet.reduced,
-                    &packet.payload,
-                    now,
-                    bonded.then_some(&mut self.core),
-                    &mut self.receive_epochs,
-                    self.advanced,
-                )?
-                else {
-                    return Ok(None);
-                };
-                source.receive_epoch = epoch;
-                output.set_receive_source(source);
-                self.last_peer = Some(path);
-                runtime.timers.observe_peer_activity(now);
-                let refresh_buffer = runtime.activate_pending_buffer_offer(now) && bonded;
-                let pair_split_advertised = runtime.pair_split_advertised;
-                if switched_framing {
-                    self.retire_unused_receive_epochs(now, false);
-                }
-                if bonded && new_leg {
-                    if let Some(clocks) = self
-                        .mixed_bond_clocks
-                        .as_mut()
-                        .filter(|_| path_mode != rist_core::TimingMode::Rtc)
-                    {
-                        clocks.observe_source_media(flow_id, now, timing_capacity);
-                    }
-                    self.note_configured_bond_window(path, flow_id, now);
-                }
-                if self.advanced && new_leg {
-                    self.receive_epochs
-                        .revoke_provisional_for_main_flow(path, flow_id, bonded);
-                }
-                if discontinuity {
-                    self.retained_main_discontinuity(path, flow_id, epoch, bonded);
-                    output.set_sequence_discontinuity();
-                }
-                if refresh_buffer {
-                    self.refresh_bonded_buffer(now);
-                }
-                return reduced_payload_event(
-                    &mut self.pair_merge,
-                    source,
-                    ports,
-                    &packet.payload,
-                    payload,
-                    pair_split_advertised,
-                    output,
-                );
+            MainPacket::Reduced(_) => {
+                unreachable!("reduced packets return via DecodedMainPacket::Reduced")
             }
             // With a key, these pass with a weak verdict that a host with
             // no key gets every time: they make a source the peer (the one
