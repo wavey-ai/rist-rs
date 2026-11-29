@@ -7452,8 +7452,8 @@ impl MainMioMultiSender {
                             Some(index) => &mut paths[index].1,
                             None => &mut *socket,
                         };
-                        let announcement_room =
-                            pending.len() + remaining < PENDING_SEND_CAPACITY.max(peers.len().saturating_mul(4));
+                        let announcement_room = pending.len() + remaining
+                            < PENDING_SEND_CAPACITY.max(peers.len().saturating_mul(4));
                         let mut write = |head: &[u8], body: &[u8]| {
                             if socket.librist_socket_retries {
                                 send_parts(socket, destination.1, head, body)

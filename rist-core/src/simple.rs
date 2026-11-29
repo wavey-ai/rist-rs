@@ -2782,9 +2782,11 @@ impl PlayoutBufferRamp {
         let window = if finished {
             self.to
         } else if self.from < self.to {
-            self.from.saturating_add(self.step.saturating_mul(completed))
+            self.from
+                .saturating_add(self.step.saturating_mul(completed))
         } else {
-            self.from.saturating_sub(self.step.saturating_mul(completed))
+            self.from
+                .saturating_sub(self.step.saturating_mul(completed))
         };
         crate::recovery::ReceiveBufferState {
             window,
@@ -8101,12 +8103,14 @@ mod tests {
     fn rtt_spike_does_not_deadlock_fresh_hole_nacks() {
         let start = Instant::now();
         let ms = Duration::from_millis;
-        let mut recovery = RecoveryConfig::default();
-        recovery.length_min = ms(120);
-        recovery.length_max = ms(120);
-        recovery.reorder_buffer = ms(15);
-        recovery.rtt_min = ms(20);
-        recovery.rtt_max = ms(500);
+        let recovery = RecoveryConfig {
+            length_min: ms(120),
+            length_max: ms(120),
+            reorder_buffer: ms(15),
+            rtt_min: ms(20),
+            rtt_max: ms(500),
+            ..RecoveryConfig::default()
+        };
         let mut receiver = SimpleReceiverCore::new(0x1122_3344, "rust", NackMode::Range)
             .with_recovery_config(recovery, CongestionControlMode::Normal)
             .with_recovery_tuning(adaptive_tuning());
@@ -8144,8 +8148,12 @@ mod tests {
         let ntp = ntp_from_unix_duration(Duration::from_secs(5));
         let mut sender = SimpleSenderCore::new(0x1122_3344, 64);
         let _ = sender.send_payload_with_sequence(40_000, b"hello", ntp, start);
-        let nack =
-            crate::packet::rtcp::encode_nack_compound(NackMode::Range, 0x1122_3344, "rx", &[40_000]);
+        let nack = crate::packet::rtcp::encode_nack_compound(
+            NackMode::Range,
+            0x1122_3344,
+            "rx",
+            &[40_000],
+        );
         let outcome = sender
             .handle_feedback_outcome_at(&nack, ntp, start + Duration::from_millis(20))
             .unwrap();

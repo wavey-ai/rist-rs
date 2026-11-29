@@ -197,24 +197,18 @@ impl ExpandedAesKey {
         let iv = iv_for_sequence(gre_version, sequence);
         match self {
             Self::Aes128(cipher) => {
-                let mut stream = ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(
-                    cipher,
-                    &iv.into(),
-                ));
+                let mut stream =
+                    ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(cipher, &iv.into()));
                 stream.apply_keystream(out);
             }
             Self::Aes192(cipher) => {
-                let mut stream = ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(
-                    cipher,
-                    &iv.into(),
-                ));
+                let mut stream =
+                    ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(cipher, &iv.into()));
                 stream.apply_keystream(out);
             }
             Self::Aes256(cipher) => {
-                let mut stream = ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(
-                    cipher,
-                    &iv.into(),
-                ));
+                let mut stream =
+                    ctr::Ctr128BE::from_core(ctr::CtrCore::inner_iv_init(cipher, &iv.into()));
                 stream.apply_keystream(out);
             }
         }
@@ -706,7 +700,9 @@ impl PskKey {
         }
         self.set_nonce(nonce)?;
         // A receive key follows the sender's nonce: it never rotates its own.
-        Ok(self.current_aes_key().apply_copy(gre_version, sequence, input))
+        Ok(self
+            .current_aes_key()
+            .apply_copy(gre_version, sequence, input))
     }
 
     /// Decrypts `input` under `nonce` and checks the plaintext with `check`

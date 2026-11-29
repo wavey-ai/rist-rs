@@ -991,7 +991,12 @@ mod tests {
 
         // seq_msb != 0 rolls over cleanly into the next upper 16-bit epoch.
         let mut wrap_nack = Vec::new();
-        encode_nack(NackMode::Range, 5, &[0xffff, 0x1_0000, 0x1_0001], &mut wrap_nack);
+        encode_nack(
+            NackMode::Range,
+            5,
+            &[0xffff, 0x1_0000, 0x1_0001],
+            &mut wrap_nack,
+        );
         assert_eq!(
             decode_nack(&wrap_nack, 0x0001_0000).unwrap(),
             vec![0x0001_ffff, 0x0002_0000, 0x0002_0001]
