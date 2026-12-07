@@ -12,9 +12,9 @@ description = "UDP/RTP adapters and operational qualification tools for rist-rs"
 native-bridge = ["dep:rist", "dep:rist-mio", "dep:mio"]
 
 [dependencies]
-rist-core = { version = "0.2.0", path = "../rist-core" }
-rist = { package = "wavey-rist", version = "0.2.0", path = "../rist", features = ["pure-rust"], optional = true }
-rist-mio = { version = "0.2.0", path = "../rist-mio", optional = true }
+rist-core = { version = "0.3.0", path = "../rist-core" }
+rist = { package = "wavey-rist", version = "0.3.0", path = "../rist", features = ["pure-rust"], optional = true }
+rist-mio = { version = "0.3.0", path = "../rist-mio", optional = true }
 mio = { version = "1", features = ["net", "os-poll"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,5 +24,5 @@ name = "rist-udp"
 required-features = ["native-bridge"]
 
 [dev-dependencies]
-rist-mio = { version = "0.2.0", path = "../rist-mio" }
+rist-mio = { version = "0.3.0", path = "../rist-mio" }
 mio = { version = "1", features = ["net", "os-poll"] }

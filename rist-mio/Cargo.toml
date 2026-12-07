@@ -9,7 +9,7 @@ description = "Nonblocking Mio UDP transport for the pure Rust RIST implementati
 
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll"] }
-rist-core = { version = "0.2.0", path = "../rist-core" }
+rist-core = { version = "0.3.0", path = "../rist-core" }
 socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(unix)'.dependencies]

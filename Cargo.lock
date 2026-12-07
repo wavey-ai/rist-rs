@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "rist-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "rist-mio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "mio",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "rist-tools"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mio",
  "rist-core",
@@ -622,7 +622,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wavey-rist"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "mio",

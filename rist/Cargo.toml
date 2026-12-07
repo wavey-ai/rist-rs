@@ -17,8 +17,8 @@ tokio = ["dep:tokio"]
 
 [dependencies]
 mio = { version = "1", features = ["os-poll"] }
-rist-core = { version = "0.2.0", path = "../rist-core" }
-rist-mio = { version = "0.2.0", path = "../rist-mio" }
+rist-core = { version = "0.3.0", path = "../rist-core" }
+rist-mio = { version = "0.3.0", path = "../rist-mio" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "macros", "net"], optional = true }
 

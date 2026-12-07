@@ -21,4 +21,4 @@ sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 # 1.9 raises the minimum Rust version above the workspace's 1.74.
-zeroize = "~1.8.2"
+zeroize = "1.8"
